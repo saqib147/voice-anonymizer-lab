@@ -14,13 +14,13 @@ export const MODEL_CATALOG = [
     id: 'stt_tts',
     name: 'STT / TTS (Whisper + Kokoro-82M)',
     badge: 'Human-Like • 100% Forensic-Proof',
-    sizeMb: '~120 MB (INT8)',
+    sizeMb: '~180 MB (cached once)',
     sampleRate: 24000,
     license: 'MIT / Apache-2.0 (100% Free)',
     multilingual: 'English, Urdu/Hindi, Spanish, French, Arabic',
     speed: 'Fast (WebGPU / WASM)',
     whyBetter:
-      'Uses Whisper Tiny + per-sentence context-emotion & prosody extraction (tone, volume, rate, pauses) + Kokoro-82M (24 kHz human-like neural TTS with selectable male/female voices). Runs 100% locally behind the scenes and outputs a clean downloadable WAV with zero original voice waves.',
+      'Uses Whisper Base (fp32 encoder with anti-hallucination decoding) + per-sentence context-emotion & prosody extraction (tone, volume, rate, pauses) + Kokoro-82M (24 kHz human-like neural TTS with selectable male/female voices). Runs 100% locally behind the scenes and outputs a clean downloadable WAV with zero original voice waves.',
     tradeoff: 'First run downloads Whisper + Kokoro-82M once (cached locally after); fine word-level syllable stretching is approximated at the sentence/clause level.',
   },
   {

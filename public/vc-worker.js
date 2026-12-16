@@ -95,16 +95,58 @@ async function getKokoro() {
   return kokoroInstance;
 }
 
+function normalizeForDedupe(str) {
+  return str
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanAndDedupeSegments(rawSegments) {
+  const cleaned = [];
+  let prevNorm = '';
+  let repeatCount = 0;
+
+  for (const seg of rawSegments) {
+    // Collapse intra-sentence repeated phrases (e.g. "I am not good. I am not good.")
+    let text = seg.text.replace(/\b(\w+(?:\s+\w+){1,6})(?:[\s,.;:!?]+\1){2,}/gi, '$1').trim();
+    if (!text) continue;
+
+    const norm = normalizeForDedupe(text);
+    if (!norm) continue;
+
+    if (norm === prevNorm) {
+      repeatCount++;
+      // Drop consecutive duplicate hallucinations
+      if (repeatCount >= 1) continue;
+    } else {
+      prevNorm = norm;
+      repeatCount = 0;
+    }
+
+    cleaned.push({ ...seg, text });
+  }
+  return cleaned;
+}
+
 async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraPitchShift) {
   const cfg = STT_TTS_LANG_MAP[langCode] || STT_TTS_LANG_MAP['en-US'];
   const { pipeline } = await getTransformers();
 
   if (!whisperPipeline) {
-    postStatus('Loading Whisper Tiny STT (cached once)...');
-    whisperPipeline = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
-      dtype: 'q8',
-      device: 'wasm',
-    });
+    postStatus('Loading Whisper Base STT (fp32 encoder, cached once)...');
+    whisperPipeline = await pipeline(
+      'automatic-speech-recognition',
+      'onnx-community/whisper-base',
+      {
+        dtype: {
+          encoder_model: 'fp32',
+          decoder_model_merged: 'q8',
+        },
+        device: 'wasm',
+      },
+    );
   }
 
   postStatus('Transcribing speech with timing behind the scenes...');
@@ -112,15 +154,16 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
     language: cfg.whisperLang,
     task: 'transcribe',
     chunk_length_s: 30,
+    stride_length_s: 5,
     return_timestamps: true,
+    condition_on_previous_text: false,
+    no_repeat_ngram_size: 3,
+    repetition_penalty: 1.2,
   });
-  const transcript = (sttOut?.text || '').trim();
-  if (!transcript) {
+  const rawTranscript = (sttOut?.text || '').trim();
+  if (!rawTranscript) {
     throw new Error('No speech detected in the recording. Please speak clearly and try again.');
   }
-
-  postStatus('Analyzing per-sentence emotion, tone, volume, rate & pauses...');
-  const overallProsody = analyzeSpeechProsody(src16k, SR_16K, transcript);
 
   // Build sentence/phrase segments with exact timestamps from Whisper chunks or punctuation
   let segments = [];
@@ -143,7 +186,7 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
     }
   }
   if (segments.length === 0) {
-    const subSentences = transcript.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
+    const subSentences = rawTranscript.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
     const totalDur = src16k.length / SR_16K;
     const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
     let cursor = 0;
@@ -153,6 +196,12 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
       cursor += subDur;
     }
   }
+
+  segments = cleanAndDedupeSegments(segments);
+  const transcript = segments.map((s) => s.text).join(' ').trim() || rawTranscript;
+
+  postStatus('Analyzing per-sentence emotion, tone, volume, rate & pauses...');
+  const overallProsody = analyzeSpeechProsody(src16k, SR_16K, transcript);
 
   // Extract per-sentence prosody & context emotion
   const sentenceProfiles = segments.map((seg) =>
@@ -177,9 +226,10 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
       outSr = generated.sampling_rate || 24000;
       let seg = new Float32Array(generated.audio);
 
-      const totalPitch = (matchProsody ? sp.pitchSemitones : 0) + (extraPitchShift || 0);
-      if (totalPitch !== 0) {
-        seg = applyPitchShift(seg, totalPitch);
+      // Only apply DSP pitch-shift if the user explicitly moved the Pitch Shift slider,
+      // keeping Kokoro-82M's neural voice completely natural without COLA artifacts.
+      if (extraPitchShift && extraPitchShift !== 0) {
+        seg = applyPitchShift(seg, extraPitchShift);
       }
       if (matchProsody && sp.ttsVolume < 0.99) {
         for (let j = 0; j < seg.length; j++) seg[j] *= sp.ttsVolume;
