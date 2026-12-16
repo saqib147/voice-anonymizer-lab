@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chatee Voice Anonymizer Lab — 4 Local ONNX Models</title>
+  <script src="/ort/ort.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b101d; color: #f1f5f9; min-height: 100vh; }
+    .container { max-width: 920px; margin: 0 auto; padding: 32px 16px 56px; }
+    .badge { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; border: 1px solid rgba(16,185,129,.3); background: rgba(16,185,129,.1); padding: 4px 12px; font-size: 12px; font-weight: 500; color: #6ee7b7; }
+    h1 { margin: 12px 0 4px; font-size: 26px; font-weight: 700; color: #fff; }
+    .subtitle { margin: 0 0 24px; font-size: 14px; color: #94a3b8; line-height: 1.5; }
+    .stack { display: flex; flex-direction: column; gap: 18px; }
+    .card { border-radius: 16px; border: 1px solid #1e293b; background: #12192b; padding: 20px; }
+    .card-title { margin: 0 0 14px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: #cbd5e1; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .btn { border: 0; border-radius: 12px; padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; color: #fff; transition: background .15s, opacity .15s; text-decoration: none; display: inline-flex; align-items: center; gap: 8px; }
+    .btn:disabled { opacity: .4; cursor: not-allowed; }
+    .btn-indigo { background: #4f46e5; }
+    .btn-indigo:hover:not(:disabled) { background: #6366f1; }
+    .btn-rose { background: #e11d48; }
+    .btn-rose:hover:not(:disabled) { background: #f43f5e; }
+    .btn-emerald { background: #059669; }
+    .btn-emerald:hover:not(:disabled) { background: #10b981; }
+    .btn-secondary { border: 1px solid #334155; background: rgba(30,41,59,.75); color: #e2e8f0; font-weight: 500; }
+    .btn-secondary:hover:not(:disabled) { background: #1e293b; }
+    .hidden { display: none !important; }
+    .muted { font-size: 12px; color: #94a3b8; margin: 12px 0 6px; }
+    audio { width: 100%; margin-top: 6px; }
+    select, input[type="range"] { width: 100%; }
+    select { border-radius: 12px; border: 1px solid #334155; background: #0b101d; padding: 10px 12px; font-size: 14px; color: #fff; outline: none; }
+    select:focus { border-color: #6366f1; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+    @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
+    .model-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    @media (max-width: 640px) { .model-grid { grid-template-columns: 1fr; } }
+    .model-card { text-align: left; border-radius: 14px; border: 1px solid #26334d; background: #0d1424; padding: 14px; cursor: pointer; color: #e2e8f0; transition: border-color .15s, background .15s; }
+    .model-card:hover { border-color: #4f46e5; background: #131d33; }
+    .model-card-active { border-color: #34d399 !important; background: rgba(16,185,129,.08) !important; box-shadow: 0 0 0 1px rgba(52,211,153,.35); }
+    .model-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .model-name { font-size: 15px; font-weight: 700; color: #fff; }
+    .model-pill { font-family: ui-monospace, monospace; font-size: 11px; color: #93c5fd; background: rgba(59,130,246,.15); padding: 2px 8px; border-radius: 999px; }
+    .model-badge { margin-top: 6px; font-size: 12px; font-weight: 600; color: #6ee7b7; }
+    .model-meta { margin-top: 4px; font-size: 11px; color: #94a3b8; }
+    .detail-box { margin-top: 14px; border-radius: 12px; border: 1px solid #26334d; background: #0b101d; padding: 14px; font-size: 13px; line-height: 1.55; }
+    .detail-title { font-weight: 700; color: #fff; margin-bottom: 6px; }
+    .detail-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: #34d399; margin-top: 8px; }
+    .detail-label.warn { color: #fbbf24; }
+    .detail-specs { margin-top: 10px; font-size: 11px; color: #94a3b8; font-family: ui-monospace, monospace; }
+    .slider-label { display: flex; justify-content: space-between; font-size: 12px; color: #94a3b8; margin-bottom: 4px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #a5b4fc; }
+    .check-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1; margin-top: 14px; cursor: pointer; }
+    .status-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1; }
+    .spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px solid rgba(52,211,153,.25); border-top-color: #34d399; animation: spin .7s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .divider { border-top: 1px solid #1e293b; margin-top: 16px; padding-top: 16px; }
+    .link { font-size: 12px; font-weight: 600; color: #34d399; text-decoration: none; }
+    .link:hover { color: #6ee7b7; }
+    .pointer-events-none { pointer-events: none; }
+    .opacity-40 { opacity: .4; }
+    .custom-ref { margin-top: 12px; border-radius: 12px; border: 1px solid #1e293b; background: #0b101d; padding: 12px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid #1e293b; vertical-align: top; }
+    th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; }
+    .tbl-sub { font-size: 11px; color: #6ee7b7; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="badge">100% Client-Side • Zero Server Audio • 4 Open-Source ONNX Models</div>
+    <h1>Voice Anonymizer Lab</h1>
+    <p class="subtitle">
+      Compare 4 local neural voice conversion models directly in your browser. Test Urdu, English, or any language—your raw voice never leaves your device.
+    </p>
+
+    <div class="stack">
+      <!-- Step 1: Choose Model -->
+      <section class="card">
+        <h2 class="card-title">1. Choose Neural Voice Conversion Model</h2>
+        <div id="modelCards" class="model-grid"></div>
+        <div class="detail-box">
+          <div id="selectedModelName" class="detail-title"></div>
+          <div class="detail-label">How it is better than the others</div>
+          <div id="selectedModelWhy" style="color:#cbd5e1;"></div>
+          <div class="detail-label warn">Trade-off</div>
+          <div id="selectedModelTradeoff" style="color:#cbd5e1;"></div>
+          <div id="selectedModelSpecs" class="detail-specs"></div>
+        </div>
+      </section>
+
+      <!-- Step 2: Source Audio -->
+      <section class="card">
+        <h2 class="card-title">2. Source Voice Note</h2>
+        <div class="row">
+          <button id="recordBtn" type="button" class="btn btn-indigo">Record Mic</button>
+          <span id="recordTimer" class="mono" style="color:#fb7185;font-size:13px;"></span>
+          <label class="btn btn-secondary">
+            Upload Audio
+            <input id="sourceFile" type="file" accept="audio/*" class="hidden" />
+          </label>
+          <button id="sampleBtn" type="button" class="btn btn-secondary">Use Sample Clip</button>
+        </div>
+        <p id="sourceInfo" class="muted">No audio loaded yet.</p>
+        <audio id="originalAudio" controls></audio>
+      </section>
+
+      <!-- Step 3: Target Voice & Options -->
+      <section class="card">
+        <h2 class="card-title">3. Target Voice &amp; Options</h2>
+        <label class="muted" style="display:block;margin-top:0;">Target Synthetic / Reference Voice</label>
+        <select id="targetVoice">
+          <option value="aria">Aria (Synthetic Reference Voice 1)</option>
+          <option value="sonia">Sonia (Synthetic Reference Voice 2)</option>
+          <option value="custom">Custom Reference Audio File...</option>
+        </select>
+
+        <div id="customRefWrap" class="custom-ref hidden">
+          <label class="muted" style="display:block;margin-top:0;">Upload Target Speaker Clip (3–15s clean speech)</label>
+          <input id="customRefFile" type="file" accept="audio/*" style="font-size:12px;color:#cbd5e1;" />
+          <p id="customRefInfo" class="muted" style="margin-bottom:0;"></p>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <div class="slider-label">
+              <span>Conversion Strength</span>
+              <span id="strengthVal" class="mono">100%</span>
+            </div>
+            <input id="strengthRange" type="range" min="25" max="100" value="100" />
+          </div>
+          <div>
+            <div class="slider-label">
+              <span>Extra Pitch Shift</span>
+              <span id="pitchVal" class="mono">0 st</span>
+            </div>
+            <input id="pitchRange" type="range" min="-6" max="6" step="1" value="0" />
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input id="noiseGateToggle" type="checkbox" />
+          Strip background room/mic hum (Noise Gate — off by default to preserve soft consonants)
+        </label>
+      </section>
+
+      <!-- Step 4: Convert & Result -->
+      <section class="card">
+        <div class="row" style="justify-content:space-between;">
+          <button id="convertBtn" type="button" disabled class="btn btn-emerald">
+            Convert Voice (100% Local)
+          </button>
+          <div class="status-wrap">
+            <span id="statusSpinner" class="spinner hidden"></span>
+            <span id="statusText">Select a model and load or record audio to start.</span>
+          </div>
+        </div>
+
+        <div class="divider">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+            <span class="card-title" style="margin:0;">Converted Output (Metadata Stripped)</span>
+            <a id="downloadLink" download="anonymized-voice.wav" class="link pointer-events-none opacity-40">
+              Download WAV
+            </a>
+          </div>
+          <audio id="convertedAudio" controls></audio>
+        </div>
+      </section>
+
+      <!-- Model Comparison Matrix -->
+      <section class="card">
+        <h2 class="card-title">Model Comparison — How Each Beats the Others</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Languages</th>
+                <th>Size</th>
+                <th>Speed</th>
+                <th>Why It's Better</th>
+              </tr>
+            </thead>
+            <tbody id="comparisonBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

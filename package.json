@@ -1,0 +1,14 @@
+{
+  "name": "voice-anonymizer-lab",
+  "version": "1.0.0",
+  "description": "100% client-side Neural Voice Conversion lab using ONNX Runtime Web (kNN-VC, FACodec, TriAAN-VC, OpenVoice v2)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "node scripts/build.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "onnxruntime-web": "^1.21.0"
+  }
+}

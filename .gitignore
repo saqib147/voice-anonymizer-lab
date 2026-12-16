@@ -1,0 +1,5 @@
+node_modules/
+vendor-voiceclonnx/
+public/models/
+public/ort/
+package-lock.json

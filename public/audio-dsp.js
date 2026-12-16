@@ -1,0 +1,457 @@
+// Pure JS DSP helpers for OpenVoice v2, FACodec, kNN-VC, and TriAAN-VC + clean WAV export
+
+export const OV2_SR = 22050;
+export const SR_16K = 16000;
+export const N_FFT = 1024;
+export const HOP_LENGTH = 256;
+export const WIN_LENGTH = 1024;
+export const SPEC_CHANNELS = 513; // N_FFT / 2 + 1
+
+// Precompute Hann windows
+const HANN_1024 = new Float32Array(1024);
+for (let i = 0; i < 1024; i++) {
+  HANN_1024[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / 1023));
+}
+const HANN_800 = new Float32Array(800);
+for (let i = 0; i < 800; i++) {
+  HANN_800[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / 799));
+}
+
+// Precompute radix-2 Cooley-Tukey FFT tables for N_FFT = 1024
+const LOG2_N = 10;
+const BIT_REV = new Uint16Array(N_FFT);
+for (let i = 0; i < N_FFT; i++) {
+  let rev = 0;
+  let x = i;
+  for (let b = 0; b < LOG2_N; b++) {
+    rev = (rev << 1) | (x & 1);
+    x >>= 1;
+  }
+  BIT_REV[i] = rev;
+}
+
+const COS_TABLE = new Float32Array(N_FFT / 2);
+const SIN_TABLE = new Float32Array(N_FFT / 2);
+for (let i = 0; i < N_FFT / 2; i++) {
+  const angle = (-2 * Math.PI * i) / N_FFT;
+  COS_TABLE[i] = Math.cos(angle);
+  SIN_TABLE[i] = Math.sin(angle);
+}
+
+function fft1024(re, im) {
+  for (let i = 0; i < N_FFT; i++) {
+    const j = BIT_REV[i];
+    if (i < j) {
+      let tmp = re[i]; re[i] = re[j]; re[j] = tmp;
+      tmp = im[i]; im[i] = im[j]; im[j] = tmp;
+    }
+  }
+  for (let size = 2; size <= N_FFT; size <<= 1) {
+    const half = size >> 1;
+    const step = N_FFT / size;
+    for (let i = 0; i < N_FFT; i += size) {
+      for (let k = 0; k < half; k++) {
+        const idx = k * step;
+        const wr = COS_TABLE[idx];
+        const wi = SIN_TABLE[idx];
+        const e = i + k;
+        const o = e + half;
+        const tr = wr * re[o] - wi * im[o];
+        const ti = wr * im[o] + wi * re[o];
+        re[o] = re[e] - tr;
+        im[o] = im[e] - ti;
+        re[e] = re[e] + tr;
+        im[e] = im[e] + ti;
+      }
+    }
+  }
+}
+
+function reflectPad(audio, pad) {
+  const n = audio.length;
+  const out = new Float32Array(n + 2 * pad);
+  for (let i = 0; i < pad; i++) {
+    let idx = pad - i;
+    while (idx < 0 || idx >= n) {
+      if (idx < 0) idx = -idx;
+      if (idx >= n) idx = 2 * n - 2 - idx;
+    }
+    out[i] = audio[Math.max(0, Math.min(n - 1, idx))];
+  }
+  out.set(audio, pad);
+  for (let i = 0; i < pad; i++) {
+    let idx = n - 2 - i;
+    while (idx < 0 || idx >= n) {
+      if (idx < 0) idx = -idx;
+      if (idx >= n) idx = 2 * n - 2 - idx;
+    }
+    out[pad + n + i] = audio[Math.max(0, Math.min(n - 1, idx))];
+  }
+  return out;
+}
+
+/**
+ * OpenVoice v2 linear magnitude spectrogram (n_fft=1024, hop=256, win=1024).
+ */
+export function computeLinearSpec(audio) {
+  const pad = (N_FFT - HOP_LENGTH) >> 1; // 384
+  const padded = reflectPad(audio, pad);
+  const nFrames = 1 + Math.floor((padded.length - N_FFT) / HOP_LENGTH);
+
+  const data = new Float32Array(SPEC_CHANNELS * nFrames); // (513, T)
+  const transposed = new Float32Array(nFrames * SPEC_CHANNELS); // (T, 513)
+
+  const re = new Float32Array(N_FFT);
+  const im = new Float32Array(N_FFT);
+
+  for (let t = 0; t < nFrames; t++) {
+    const offset = t * HOP_LENGTH;
+    for (let i = 0; i < N_FFT; i++) {
+      re[i] = padded[offset + i] * HANN_1024[i];
+      im[i] = 0;
+    }
+    fft1024(re, im);
+
+    const rowBase = t * SPEC_CHANNELS;
+    for (let c = 0; c < SPEC_CHANNELS; c++) {
+      const mag = Math.sqrt(re[c] * re[c] + im[c] * im[c] + 1e-6);
+      data[c * nFrames + t] = mag;
+      transposed[rowBase + c] = mag;
+    }
+  }
+
+  return { data, transposed, frames: nFrames };
+}
+
+// Cached 80-bin HTK Mel Filterbank (Slaney norm) for FACodec 16 kHz prosody mel
+let cachedFaMelFb = null;
+function getFacodecMelFilterbank() {
+  if (cachedFaMelFb) return cachedFaMelFb;
+  const nMels = 80;
+  const nBins = 513;
+  const sr = 16000;
+  const hzToMel = (f) => 2595.0 * Math.log10(1.0 + f / 700.0);
+  const melToHz = (m) => 700.0 * (Math.pow(10.0, m / 2595.0) - 1.0);
+  const melMin = hzToMel(0.0);
+  const melMax = hzToMel(8000.0);
+  const hzPts = new Float64Array(nMels + 2);
+  const binPts = new Int32Array(nMels + 2);
+  for (let i = 0; i < nMels + 2; i++) {
+    const m = melMin + ((melMax - melMin) * i) / (nMels + 1);
+    hzPts[i] = melToHz(m);
+    binPts[i] = Math.floor(((N_FFT + 1) * hzPts[i]) / sr);
+  }
+  const fb = new Float32Array(nMels * nBins);
+  for (let m = 1; m <= nMels; m++) {
+    const fl = binPts[m - 1];
+    const fc = binPts[m];
+    const fr = binPts[m + 1];
+    const enorm = 2.0 / (hzPts[m + 1] - hzPts[m - 1]);
+    const row = (m - 1) * nBins;
+    for (let k = fl; k < fc; k++) {
+      if (fc !== fl && k >= 0 && k < nBins) fb[row + k] = ((k - fl) / (fc - fl)) * enorm;
+    }
+    for (let k = fc; k < fr; k++) {
+      if (fr !== fc && k >= 0 && k < nBins) fb[row + k] = ((fr - k) / (fr - fc)) * enorm;
+    }
+  }
+  cachedFaMelFb = fb;
+  return fb;
+}
+
+/**
+ * FACodec 20-bin log-mel prosody feature matching FACodecEncoderV2.get_prosody_feature.
+ * Returns { data: Float32Array (20 * T), frames: T }
+ */
+export function computeFacodecProsodyMel(audio16k) {
+  const hop = 200;
+  const win = 800;
+  const pad = (N_FFT - hop) >> 1; // 412
+  const padded = reflectPad(audio16k, pad);
+  const nFrames = 1 + Math.floor((padded.length - win) / hop);
+  const fb = getFacodecMelFilterbank();
+  const mel20 = new Float32Array(20 * nFrames);
+
+  const re = new Float32Array(N_FFT);
+  const im = new Float32Array(N_FFT);
+  const mag = new Float32Array(SPEC_CHANNELS);
+
+  for (let t = 0; t < nFrames; t++) {
+    const offset = t * hop;
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < win; i++) {
+      re[i] = padded[offset + i] * HANN_800[i];
+    }
+    fft1024(re, im);
+    for (let c = 0; c < SPEC_CHANNELS; c++) {
+      mag[c] = Math.sqrt(re[c] * re[c] + im[c] * im[c]);
+    }
+    for (let m = 0; m < 20; m++) {
+      const row = m * SPEC_CHANNELS;
+      let sum = 0;
+      for (let c = 0; c < SPEC_CHANNELS; c++) {
+        sum += fb[row + c] * mag[c];
+      }
+      mel20[m * nFrames + t] = Math.log(Math.max(1e-5, sum));
+    }
+  }
+  return { data: mel20, frames: nFrames };
+}
+
+/**
+ * TriAAN-VC normalized log-F0 extractor using autocorrelation at 16 kHz (hop=160).
+ */
+export function extractLogF0(audio16k, sr = 16000, hopLength = 160, f0Min = 80, f0Max = 800) {
+  const nFrames = Math.floor(audio16k.length / hopLength);
+  const lf0 = new Float32Array(nFrames);
+  const minLag = Math.floor(sr / f0Max);
+  const maxLag = Math.floor(sr / f0Min);
+  const frameLen = maxLag * 2 + 1;
+  const frame = new Float32Array(frameLen);
+
+  for (let i = 0; i < nFrames; i++) {
+    const start = i * hopLength;
+    let sum = 0;
+    for (let j = 0; j < frameLen; j++) {
+      const v = start + j < audio16k.length ? audio16k[start + j] : 0;
+      frame[j] = v;
+      sum += v;
+    }
+    const mean = sum / frameLen;
+    let energy = 0;
+    for (let j = 0; j < frameLen; j++) {
+      frame[j] -= mean;
+      energy += frame[j] * frame[j];
+    }
+    if (energy < 1e-8) continue;
+
+    let bestLag = -1;
+    let bestCorr = -1;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let dot = 0;
+      const lim = frameLen - lag;
+      for (let j = 0; j < lim; j++) {
+        dot += frame[j] * frame[j + lag];
+      }
+      const corr = dot / (energy + 1e-8);
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+    if (bestCorr > 0.3 && bestLag > 0) {
+      lf0[i] = Math.log(sr / bestLag + 1e-8);
+    }
+  }
+
+  let count = 0;
+  let mu = 0;
+  for (let i = 0; i < nFrames; i++) {
+    if (lf0[i] !== 0) {
+      mu += lf0[i];
+      count++;
+    }
+  }
+  if (count > 1) {
+    mu /= count;
+    let varSum = 0;
+    for (let i = 0; i < nFrames; i++) {
+      if (lf0[i] !== 0) {
+        const d = lf0[i] - mu;
+        varSum += d * d;
+      }
+    }
+    const sigma = Math.sqrt(varSum / count) + 1e-8;
+    for (let i = 0; i < nFrames; i++) {
+      if (lf0[i] !== 0) {
+        lf0[i] = (lf0[i] - mu) / sigma;
+      }
+    }
+  }
+  return lf0;
+}
+
+/**
+ * kNN-VC L2 frame matching: replaces each source frame (T_src, D) with mean of k nearest
+ * reference frames (T_ref, D). Returns channels-first Float32Array (D * T_src) for HiFi-GAN.
+ */
+export function knnMatchFeatures(srcFeats, tSrc, refFeats, tRef, dim = 1024, k = 4) {
+  const effK = Math.max(1, Math.min(k, tRef));
+  const refNormSq = new Float32Array(tRef);
+  for (let r = 0; r < tRef; r++) {
+    const base = r * dim;
+    let s = 0;
+    for (let d = 0; d < dim; d++) {
+      const v = refFeats[base + d];
+      s += v * v;
+    }
+    refNormSq[r] = s;
+  }
+
+  const out = new Float32Array(dim * tSrc); // channels-first (1, dim, T_src)
+  const bestDists = new Float32Array(effK);
+  const bestIdx = new Int32Array(effK);
+
+  for (let t = 0; t < tSrc; t++) {
+    const sBase = t * dim;
+    let sNorm = 0;
+    for (let d = 0; d < dim; d++) {
+      const v = srcFeats[sBase + d];
+      sNorm += v * v;
+    }
+
+    bestDists.fill(Infinity);
+    bestIdx.fill(0);
+    let worstPos = 0;
+    let worstDist = Infinity;
+
+    for (let r = 0; r < tRef; r++) {
+      const rBase = r * dim;
+      let dot = 0;
+      for (let d = 0; d < dim; d++) {
+        dot += srcFeats[sBase + d] * refFeats[rBase + d];
+      }
+      const dist = sNorm + refNormSq[r] - 2 * dot;
+      if (dist < worstDist) {
+        bestDists[worstPos] = dist;
+        bestIdx[worstPos] = r;
+        // find new worst
+        worstPos = 0;
+        worstDist = bestDists[0];
+        for (let j = 1; j < effK; j++) {
+          if (bestDists[j] > worstDist) {
+            worstDist = bestDists[j];
+            worstPos = j;
+          }
+        }
+      }
+    }
+
+    const invK = 1 / effK;
+    for (let d = 0; d < dim; d++) {
+      let acc = 0;
+      for (let j = 0; j < effK; j++) {
+        acc += refFeats[bestIdx[j] * dim + d];
+      }
+      out[d * tSrc + t] = acc * invK;
+    }
+  }
+
+  return out;
+}
+
+export function peakNormalize(audio) {
+  let peak = 0;
+  for (let i = 0; i < audio.length; i++) {
+    const a = Math.abs(audio[i]);
+    if (a > peak) peak = a;
+  }
+  if (peak <= 0) return audio;
+  const out = new Float32Array(audio.length);
+  const scale = 0.99 / peak;
+  for (let i = 0; i < audio.length; i++) out[i] = audio[i] * scale;
+  return out;
+}
+
+/**
+ * Decodes any browser-supported audio ArrayBuffer and resamples to targetSr mono Float32Array.
+ */
+export async function decodeAndResample(arrayBuffer, targetSr) {
+  const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const decoded = await tempCtx.decodeAudioData(arrayBuffer.slice(0));
+  await tempCtx.close();
+
+  const targetLength = Math.max(1, Math.ceil(decoded.duration * targetSr));
+  const offline = new OfflineAudioContext(1, targetLength, targetSr);
+  const source = offline.createBufferSource();
+
+  const monoBuffer = offline.createBuffer(1, decoded.length, decoded.sampleRate);
+  const out = monoBuffer.getChannelData(0);
+  const channels = decoded.numberOfChannels;
+  for (let ch = 0; ch < channels; ch++) {
+    const chData = decoded.getChannelData(ch);
+    for (let i = 0; i < decoded.length; i++) {
+      out[i] += chData[i] / channels;
+    }
+  }
+
+  source.buffer = monoBuffer;
+  source.connect(offline.destination);
+  source.start(0);
+  const rendered = await offline.startRendering();
+  return new Float32Array(rendered.getChannelData(0));
+}
+
+export function decodeAndResampleTo22050(arrayBuffer) {
+  return decodeAndResample(arrayBuffer, OV2_SR);
+}
+
+export function applyNoiseGate(samples, thresholdDb = -42) {
+  const threshold = Math.pow(10, thresholdDb / 20);
+  const out = new Float32Array(samples.length);
+  let env = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const abs = Math.abs(samples[i]);
+    env = env * 0.99 + abs * 0.01;
+    const gain = env < threshold ? Math.max(0.02, env / threshold) : 1.0;
+    out[i] = samples[i] * gain;
+  }
+  return out;
+}
+
+export function applyPitchShift(samples, semitones) {
+  if (!semitones || Math.abs(semitones) < 0.05) return samples;
+  const factor = Math.pow(2, semitones / 12);
+  const out = new Float32Array(samples.length);
+  const grainSize = 1024;
+  const hop = 256;
+  for (let pos = 0; pos + grainSize < samples.length; pos += hop) {
+    for (let i = 0; i < grainSize; i++) {
+      const srcIdx = pos + i * factor;
+      const i0 = Math.floor(srcIdx);
+      const frac = srcIdx - i0;
+      if (i0 >= 0 && i0 + 1 < samples.length) {
+        const val = samples[i0] * (1 - frac) + samples[i0 + 1] * frac;
+        const win = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (grainSize - 1)));
+        out[pos + i] += val * win * 0.5;
+      }
+    }
+  }
+  return out;
+}
+
+export function encodeCleanWav(samples, sampleRate = OV2_SR) {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeString = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
