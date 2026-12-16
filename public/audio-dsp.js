@@ -776,6 +776,68 @@ export function measureRealSilenceSec(samples16k, sr, t1Sec, t2Sec, peakRef = 0.
 }
 
 /**
+ * Extracts RVC v2 F0 pitch tensors at 100 Hz (hop=160 at 16 kHz):
+ * - pitchf: Float32Array of F0 in Hz (0 for unvoiced)
+ * - pitch:  BigInt64Array of mel-quantized F0 in 1..255 (0 for unvoiced)
+ */
+export function extractRvcPitch(samples16k, sr = SR_16K, hop = 160, semitoneShift = 0) {
+  const nFrames = Math.max(1, Math.floor(samples16k.length / hop));
+  const pitchf = new Float32Array(nFrames);
+  const pitch = new BigInt64Array(nFrames);
+
+  const minLag = Math.floor(sr / 1100);
+  const maxLag = Math.floor(sr / 50);
+  const winLen = maxLag * 2 + 1;
+  const shiftMul = semitoneShift ? Math.pow(2, semitoneShift / 12) : 1.0;
+
+  const f0Min = 50.0;
+  const f0Max = 1100.0;
+  const f0MelMin = 1127.0 * Math.log(1.0 + f0Min / 700.0);
+  const f0MelMax = 1127.0 * Math.log(1.0 + f0Max / 700.0);
+
+  for (let t = 0; t < nFrames; t++) {
+    const start = t * hop;
+    if (start + winLen > samples16k.length) break;
+
+    let mean = 0;
+    for (let i = 0; i < winLen; i++) mean += samples16k[start + i];
+    mean /= winLen;
+
+    let energy = 0;
+    for (let i = 0; i < winLen; i++) {
+      const d = samples16k[start + i] - mean;
+      energy += d * d;
+    }
+    if (energy < 1e-4) continue;
+
+    let bestLag = -1;
+    let bestCorr = 0;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let dot = 0;
+      const lim = winLen - lag;
+      for (let i = 0; i < lim; i++) {
+        dot += (samples16k[start + i] - mean) * (samples16k[start + i + lag] - mean);
+      }
+      const corr = dot / (energy + 1e-8);
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+
+    if (bestCorr > 0.36 && bestLag > 0) {
+      const hz = Math.min(f0Max, Math.max(f0Min, (sr / bestLag) * shiftMul));
+      pitchf[t] = hz;
+      const mel = 1127.0 * Math.log(1.0 + hz / 700.0);
+      const coarse = Math.round(((mel - f0MelMin) * 254.0) / (f0MelMax - f0MelMin) + 1.0);
+      pitch[t] = BigInt(Math.max(1, Math.min(255, coarse)));
+    }
+  }
+
+  return { pitchf, pitch, frames: nFrames };
+}
+
+/**
  * Infers emotion/delivery from BOTH text context (punctuation, sentiment/intent cues)
  * and acoustic prosody (rate, pitch spread, energy) for a single sentence.
  */

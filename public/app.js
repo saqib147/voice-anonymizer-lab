@@ -82,10 +82,17 @@ function getSelectedModel() {
 }
 
 function syncModePanels() {
-  const isStt = selectedModelId === 'stt_tts';
-  $('neuralOptionsWrap').classList.toggle('hidden', isStt);
-  $('sttTtsOptionsWrap').classList.toggle('hidden', !isStt);
-  if (!isStt) {
+  const isKokoro = selectedModelId === 'stt_tts';
+  const isChatterbox = selectedModelId === 'chatterbox_turbo';
+  const isRvc = selectedModelId === 'rvc_v2';
+  const isSttLike = isKokoro || isChatterbox;
+
+  $('neuralOptionsWrap').classList.toggle('hidden', isSttLike || isRvc);
+  $('rvcOptionsWrap').classList.toggle('hidden', !isRvc);
+  $('sttTtsOptionsWrap').classList.toggle('hidden', !isSttLike);
+  $('kokoroVoiceWrap').classList.toggle('hidden', !isKokoro);
+  $('chatterboxVoiceWrap').classList.toggle('hidden', !isChatterbox);
+  if (!isSttLike) {
     $('sttProsodySummary').classList.add('hidden');
   }
 }
@@ -362,6 +369,15 @@ $('sttPitchRange').addEventListener('input', () => {
   const v = Number($('sttPitchRange').value);
   $('sttPitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
 });
+$('rvcPitchRange').addEventListener('input', () => {
+  const v = Number($('rvcPitchRange').value);
+  $('rvcPitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
+});
+$('chatterboxTargetVoice').addEventListener('change', () => {
+  if ($('chatterboxTargetVoice').value === 'custom') {
+    $('customRefFile').click();
+  }
+});
 
 $('sttLang').addEventListener('change', populateKokoroVoices);
 
@@ -391,6 +407,37 @@ $('convertBtn').addEventListener('click', async () => {
         [src16k.buffer],
       );
       if (result.prosody) renderProsodyGrid(result.prosody);
+    } else if (model.id === 'chatterbox_turbo') {
+      const src16k = await decodeAndResample(sourceRawBuffer, SR_16K);
+      const refChoice = $('chatterboxTargetVoice').value;
+      const refBuf = await getReferenceBuffer(refChoice);
+      const ref24k = await decodeAndResample(refBuf, 24000);
+      result = await runWorkerConversion(
+        {
+          modelId: 'chatterbox_turbo',
+          srcSamples: src16k.buffer,
+          refSamples: ref24k.buffer,
+          refKey: refChoice,
+          sttLang: $('sttLang').value,
+          matchProsody: $('matchProsodyToggle').checked,
+          pitchShift: Number($('sttPitchRange').value),
+        },
+        [src16k.buffer, ref24k.buffer],
+      );
+      if (result.prosody) renderProsodyGrid(result.prosody);
+    } else if (model.id === 'rvc_v2') {
+      const src16k = await decodeAndResample(sourceRawBuffer, SR_16K);
+      $('sttProsodySummary').classList.add('hidden');
+      result = await runWorkerConversion(
+        {
+          modelId: 'rvc_v2',
+          srcSamples: src16k.buffer,
+          rvcVoice: $('rvcVoiceSelect').value,
+          pitchShift: Number($('rvcPitchRange').value),
+          noiseGate: $('noiseGateToggle').checked,
+        },
+        [src16k.buffer],
+      );
     } else {
       const srcSamples = await decodeAndResample(sourceRawBuffer, targetSr);
       $('sttProsodySummary').classList.add('hidden');

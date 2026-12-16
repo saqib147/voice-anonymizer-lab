@@ -13,6 +13,7 @@ import {
   computeLinearSpec,
   conditionSpeechAudio,
   extractLogF0,
+  extractRvcPitch,
   knnMatchFeatures,
   measureRealSilenceSec,
   peakNormalize,
@@ -40,6 +41,8 @@ const HF_MODEL_URLS = {
   'pwg_vocoder_q8.onnx': `${HF_BASE}/triaan-vc/resolve/main/pwg_vocoder_q8.onnx`,
 };
 
+const HF_CB_BASE = 'https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx';
+const HF_RVC_BASE = 'https://huggingface.co/ozada/onnx_rvc/resolve/main';
 const MODEL_CACHE_NAME = 'voice-anonymizer-models-v1';
 const isLocalHost =
   self.location.hostname === '127.0.0.1' || self.location.hostname === 'localhost';
@@ -54,6 +57,9 @@ let whisperDeviceUsed = 'wasm';
 let kokoroInstance = null;
 let kokoroLoadPromise = null;
 let kokoroDeviceUsed = 'wasm';
+let chatterboxBundle = null;
+let chatterboxLoadPromise = null;
+let chatterboxDeviceUsed = 'wasm';
 const ttsPipelineCache = new Map();
 
 const STT_TTS_LANG_MAP = {
@@ -811,6 +817,523 @@ async function runTriAAN(src16k, ref16k, refKey) {
   return { samples: new Float32Array(wavOut[Object.keys(wavOut)[0]].data), sampleRate: SR_16K };
 }
 
+async function fetchUrlBytesWithCache(url, label) {
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(url);
+      if (cached && cached.ok) {
+        return new Uint8Array(await cached.arrayBuffer());
+      }
+    } catch {}
+  }
+
+  const resp = await fetch(url);
+  if (!resp || !resp.ok) {
+    throw new Error(`Failed to fetch ${label} (HTTP ${resp?.status || 'network'})`);
+  }
+
+  const total = Number(resp.headers.get('content-length') || 0);
+  let bytes;
+  if (resp.body && total > 0) {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+    let lastPct = -1;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      const pct = Math.min(100, Math.round((received / total) * 100));
+      if (pct !== lastPct && pct % 10 === 0) {
+        lastPct = pct;
+        postStatus(`Downloading ${label} (${pct}%)...`);
+      }
+    }
+    bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      bytes.set(c, offset);
+      offset += c.length;
+    }
+  } else {
+    bytes = new Uint8Array(await resp.arrayBuffer());
+  }
+
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      await cache.put(
+        url,
+        new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } }),
+      );
+    } catch {}
+  }
+  return bytes;
+}
+
+async function loadExternalDataSession(name, preferWebGpu = true) {
+  const cacheKey = `cb:${name}`;
+  if (sessionCache.has(cacheKey)) return sessionCache.get(cacheKey);
+
+  const graphFile = `${name}_q4.onnx`;
+  const dataFile = `${name}_q4.onnx_data`;
+  const [graphBytes, dataBytes] = await Promise.all([
+    fetchUrlBytesWithCache(`${HF_CB_BASE}/${graphFile}`, graphFile),
+    fetchUrlBytesWithCache(`${HF_CB_BASE}/${dataFile}`, dataFile),
+  ]);
+
+  const device = preferWebGpu ? await detectDevice() : 'wasm';
+  const baseOpts = {
+    externalData: [{ path: dataFile, data: dataBytes }],
+    graphOptimizationLevel: 'all',
+  };
+
+  let sess;
+  if (device === 'webgpu') {
+    try {
+      sess = await ort.InferenceSession.create(graphBytes, {
+        ...baseOpts,
+        executionProviders: ['webgpu', 'wasm'],
+      });
+      chatterboxDeviceUsed = 'webgpu';
+    } catch {
+      sess = await ort.InferenceSession.create(graphBytes, {
+        ...baseOpts,
+        executionProviders: ['wasm'],
+      });
+      chatterboxDeviceUsed = 'wasm';
+    }
+  } else {
+    sess = await ort.InferenceSession.create(graphBytes, {
+      ...baseOpts,
+      executionProviders: ['wasm'],
+    });
+    chatterboxDeviceUsed = 'wasm';
+  }
+  sessionCache.set(cacheKey, sess);
+  return sess;
+}
+
+async function getChatterboxBundle() {
+  if (chatterboxBundle) return chatterboxBundle;
+  if (chatterboxLoadPromise) return chatterboxLoadPromise;
+
+  chatterboxLoadPromise = (async () => {
+    const { AutoTokenizer } = await getTransformers();
+    postStatus('Loading Chatterbox-Turbo tokenizer & 4 ONNX stages (cached once)...');
+    const tokenizer = await AutoTokenizer.from_pretrained('ResembleAI/chatterbox-turbo-ONNX');
+    const speechEncoder = await loadExternalDataSession('speech_encoder', true);
+    const embedTokens = await loadExternalDataSession('embed_tokens', true);
+    const languageModel = await loadExternalDataSession('language_model', true);
+    const condDecoder = await loadExternalDataSession('conditional_decoder', true);
+    chatterboxBundle = { tokenizer, speechEncoder, embedTokens, languageModel, condDecoder };
+    return chatterboxBundle;
+  })().catch((err) => {
+    chatterboxLoadPromise = null;
+    throw err;
+  });
+
+  return chatterboxLoadPromise;
+}
+
+function mapParalinguisticTagsForChatterbox(str) {
+  return str
+    .replace(/\*(?:sighs?|sighing)\*/gi, '[sigh]')
+    .replace(/\*(?:laughs?|laughing|giggles?)\*/gi, '[laugh]')
+    .replace(/\*(?:chuckles?|chuckling)\*/gi, '[chuckle]')
+    .replace(/\*(?:coughs?|coughing)\*/gi, '[cough]')
+    .replace(/\*(?:gasps?|gasping)\*/gi, '[gasp]');
+}
+
+async function synthesizeChatterboxClause(bundle, refCond, text) {
+  const { tokenizer, embedTokens, languageModel, condDecoder } = bundle;
+  const START_SPEECH_TOKEN = 6561n;
+  const STOP_SPEECH_TOKEN = 6562n;
+  const SILENCE_TOKEN = 4299n;
+  const NUM_KV_HEADS = 16;
+  const HEAD_DIM = 64;
+  const REPETITION_PENALTY = 1.2;
+
+  const encoded = tokenizer(text);
+  const rawIds = encoded.input_ids?.data || encoded.input_ids || [];
+  const tokenIds = BigInt64Array.from(Array.from(rawIds, (x) => BigInt(x)));
+  if (tokenIds.length === 0) return new Float32Array(0);
+
+  let curInputIds = new ort.Tensor('int64', tokenIds, [1, tokenIds.length]);
+  const generatedTokens = [START_SPEECH_TOKEN];
+  const maxNewTokens = Math.min(640, Math.max(120, text.length * 9));
+
+  const kvInputNames = languageModel.inputNames.filter((n) => n.includes('past_key_values'));
+  const presentOutputNames = languageModel.outputNames.filter((n) => n.includes('present'));
+
+  let pastKv = {};
+  let attentionMaskData = null;
+  let positionIdsData = null;
+  let totalSeqLen = 0;
+
+  for (let step = 0; step < maxNewTokens; step++) {
+    const embOut = await embedTokens.run({ input_ids: curInputIds });
+    let inputsEmbeds = embOut[embedTokens.outputNames[0]];
+
+    if (step === 0) {
+      const condEmb = refCond.condEmb;
+      const condLen = condEmb.dims[1];
+      const txtLen = inputsEmbeds.dims[1];
+      const hidden = inputsEmbeds.dims[2];
+      totalSeqLen = condLen + txtLen;
+      const merged = new Float32Array(totalSeqLen * hidden);
+      merged.set(condEmb.data, 0);
+      merged.set(inputsEmbeds.data, condLen * hidden);
+      inputsEmbeds = new ort.Tensor('float32', merged, [1, totalSeqLen, hidden]);
+
+      for (const name of kvInputNames) {
+        pastKv[name] = new ort.Tensor('float32', new Float32Array(0), [1, NUM_KV_HEADS, 0, HEAD_DIM]);
+      }
+      attentionMaskData = new BigInt64Array(totalSeqLen);
+      attentionMaskData.fill(1n);
+      positionIdsData = new BigInt64Array(totalSeqLen);
+      for (let p = 0; p < totalSeqLen; p++) positionIdsData[p] = BigInt(p);
+    }
+
+    const lmFeeds = {
+      inputs_embeds: inputsEmbeds,
+      attention_mask: new ort.Tensor('int64', attentionMaskData, [1, attentionMaskData.length]),
+      position_ids: new ort.Tensor('int64', positionIdsData, [1, positionIdsData.length]),
+      ...pastKv,
+    };
+
+    const lmOut = await languageModel.run(lmFeeds);
+    const logitsTensor = lmOut[languageModel.outputNames[0]];
+    const vocabSize = logitsTensor.dims[2];
+    const seqOutLen = logitsTensor.dims[1];
+    const lastOffset = (seqOutLen - 1) * vocabSize;
+
+    // Copy last-step logits and apply repetition penalty
+    const scores = new Float32Array(vocabSize);
+    for (let v = 0; v < vocabSize; v++) scores[v] = logitsTensor.data[lastOffset + v];
+    for (let g = 0; g < generatedTokens.length; g++) {
+      const tok = Number(generatedTokens[g]);
+      if (tok >= 0 && tok < vocabSize) {
+        scores[tok] = scores[tok] < 0 ? scores[tok] * REPETITION_PENALTY : scores[tok] / REPETITION_PENALTY;
+      }
+    }
+
+    let bestTok = 0;
+    let bestScore = -Infinity;
+    for (let v = 0; v < vocabSize; v++) {
+      if (scores[v] > bestScore) {
+        bestScore = scores[v];
+        bestTok = v;
+      }
+    }
+
+    const nextTokBig = BigInt(bestTok);
+    generatedTokens.push(nextTokBig);
+    if (nextTokBig === STOP_SPEECH_TOKEN) break;
+
+    curInputIds = new ort.Tensor('int64', BigInt64Array.from([nextTokBig]), [1, 1]);
+    const nextMask = new BigInt64Array(attentionMaskData.length + 1);
+    nextMask.set(attentionMaskData, 0);
+    nextMask[attentionMaskData.length] = 1n;
+    attentionMaskData = nextMask;
+    positionIdsData = BigInt64Array.from([BigInt(totalSeqLen + step)]);
+
+    for (let j = 0; j < kvInputNames.length; j++) {
+      pastKv[kvInputNames[j]] = lmOut[presentOutputNames[j]];
+    }
+  }
+
+  // Strip START_SPEECH_TOKEN and optional trailing STOP_SPEECH_TOKEN
+  const endSlice =
+    generatedTokens[generatedTokens.length - 1] === STOP_SPEECH_TOKEN
+      ? generatedTokens.length - 1
+      : generatedTokens.length;
+  const speechBody = generatedTokens.slice(1, endSlice);
+  const promptData = refCond.promptToken.data;
+  const combinedTokens = new BigInt64Array(promptData.length + speechBody.length + 3);
+  for (let i = 0; i < promptData.length; i++) combinedTokens[i] = BigInt(promptData[i]);
+  for (let i = 0; i < speechBody.length; i++) combinedTokens[promptData.length + i] = speechBody[i];
+  combinedTokens[promptData.length + speechBody.length] = SILENCE_TOKEN;
+  combinedTokens[promptData.length + speechBody.length + 1] = SILENCE_TOKEN;
+  combinedTokens[promptData.length + speechBody.length + 2] = SILENCE_TOKEN;
+
+  const decOut = await condDecoder.run({
+    speech_tokens: new ort.Tensor('int64', combinedTokens, [1, combinedTokens.length]),
+    speaker_embeddings: refCond.speakerEmbeddings,
+    speaker_features: refCond.speakerFeatures,
+  });
+  return new Float32Array(decOut[condDecoder.outputNames[0]].data);
+}
+
+async function runChatterboxTurboPipeline(src16k, ref24k, refKey, langCode, matchProsody, extraPitchShift) {
+  const cfg = STT_TTS_LANG_MAP[langCode] || STT_TTS_LANG_MAP['en-US'];
+  const [sttPipe, bundle] = await Promise.all([getWhisper(false), getChatterboxBundle()]);
+
+  // Encode target reference voice once (24 kHz, capped at 10s) and cache per refKey
+  const refCacheKey = `chatterbox:${refKey}`;
+  let refCond = refKey !== 'custom' ? refFeatureCache.get(refCacheKey) : null;
+  if (!refCond) {
+    postStatus('Encoding target voice for Chatterbox-Turbo (cached once)...');
+    const refCap = peakNormalize(capReferenceLength(ref24k, 24000, 10));
+    const seOut = await bundle.speechEncoder.run({
+      audio_values: new ort.Tensor('float32', refCap, [1, refCap.length]),
+    });
+    const outNames = bundle.speechEncoder.outputNames;
+    refCond = {
+      condEmb: seOut[outNames[0]],
+      promptToken: seOut[outNames[1]],
+      speakerEmbeddings: seOut[outNames[2]],
+      speakerFeatures: seOut[outNames[3]],
+    };
+    if (refKey !== 'custom') refFeatureCache.set(refCacheKey, refCond);
+  }
+
+  // Transcribe with Whisper Base word-level timestamps & preserve paralinguistic tags
+  const totalSrcSec = src16k.length / SR_16K;
+  let srcPeakRms = 0.05;
+  for (let p = 0; p + 320 <= src16k.length; p += 320) {
+    let sq = 0;
+    for (let i = 0; i < 320; i++) sq += src16k[p + i] * src16k[p + i];
+    const r = Math.sqrt(sq / 320);
+    if (r > srcPeakRms) srcPeakRms = r;
+  }
+
+  const islands = splitSpeechByPauses(src16k, SR_16K, 1600, 160);
+  const allWords = [];
+  for (let idx = 0; idx < islands.length; idx++) {
+    const island = islands[idx];
+    postStatus(
+      islands.length > 1
+        ? `Transcribing section ${idx + 1}/${islands.length} (${whisperDeviceUsed.toUpperCase()})...`
+        : `Transcribing speech (${whisperDeviceUsed.toUpperCase()})...`,
+    );
+    const baseOpts = {
+      language: cfg.whisperLang,
+      task: 'transcribe',
+      chunk_length_s: 30,
+      stride_length_s: 5,
+      condition_on_previous_text: false,
+      no_repeat_ngram_size: 3,
+      repetition_penalty: 1.2,
+    };
+    let sttOut;
+    try {
+      sttOut = await sttPipe(island.samples, { ...baseOpts, return_timestamps: 'word' });
+    } catch {
+      sttOut = await sttPipe(island.samples, { ...baseOpts, return_timestamps: true });
+    }
+
+    const speechStart = island.speechStartSec ?? island.startSec;
+    const speechEnd = island.speechEndSec ?? island.endSec;
+    const rawChunks = Array.isArray(sttOut?.chunks) ? sttOut.chunks : [];
+    const islandWords = [];
+    for (const c of rawChunks) {
+      const mapped = mapParalinguisticTagsForChatterbox(c.text || '');
+      const cleaned = mapped.includes('[') ? mapped.trim() : stripNonSpeechTags(mapped);
+      if (!cleaned) continue;
+      const [localS, localE] = Array.isArray(c.timestamp) ? c.timestamp : [0, speechEnd - speechStart];
+      const s = Math.max(speechStart, island.startSec + (typeof localS === 'number' ? localS : 0));
+      const e = Math.min(
+        speechEnd,
+        island.startSec +
+          (typeof localE === 'number' && localE > (localS || 0)
+            ? localE
+            : typeof localS === 'number'
+              ? localS + 0.2
+              : island.endSec - island.startSec),
+      );
+      islandWords.push({ text: cleaned, startSec: s, endSec: Math.max(s + 0.08, e), islandIdx: idx });
+    }
+    if (islandWords.length === 0) {
+      const full = stripNonSpeechTags(mapParalinguisticTagsForChatterbox(sttOut?.text || ''));
+      if (full) islandWords.push({ text: full, startSec: speechStart, endSec: speechEnd, islandIdx: idx });
+    }
+    if (islandWords.length > 0) {
+      islandWords[0].startSec = speechStart;
+      islandWords[islandWords.length - 1].endSec = speechEnd;
+      allWords.push(...islandWords);
+    }
+  }
+
+  // Group into natural clauses with exact pauses
+  const segments = [];
+  let cur = null;
+  for (const w of allWords) {
+    if (!cur) {
+      cur = { text: w.text, startSec: w.startSec, endSec: w.endSec, wordCount: 1, islandIdx: w.islandIdx, pauseAfterSec: 0 };
+      continue;
+    }
+    const crossIsland = w.islandIdx !== cur.islandIdx;
+    const rawGapSec = Math.max(0, w.startSec - cur.endSec);
+    const realSilentSec = crossIsland
+      ? rawGapSec
+      : rawGapSec >= 0.15
+        ? measureRealSilenceSec(src16k, SR_16K, cur.endSec, w.startSec, srcPeakRms)
+        : 0;
+    const effectiveGapSec = Math.max(rawGapSec, realSilentSec);
+    const endsSentence = /[.!?।،۔]$/.test(cur.text);
+
+    if (crossIsland || effectiveGapSec >= 0.36 || endsSentence || cur.wordCount >= 22) {
+      cur.pauseAfterSec = Math.min(3.0, Math.max(endsSentence ? 0.28 : 0.2, effectiveGapSec));
+      segments.push(cur);
+      cur = { text: w.text, startSec: w.startSec, endSec: w.endSec, wordCount: 1, islandIdx: w.islandIdx, pauseAfterSec: 0 };
+    } else {
+      cur.text = `${cur.text} ${w.text}`.trim();
+      cur.endSec = Math.max(cur.endSec, w.endSec);
+      cur.wordCount += 1;
+    }
+  }
+  if (cur) segments.push(cur);
+  if (segments.length === 0) {
+    throw new Error('No speech detected in the recording. Please speak clearly and try again.');
+  }
+
+  const transcript = segments.map((s) => s.text).join(' ').trim();
+  const overallProsody = analyzeSpeechProsody(src16k, SR_16K, transcript);
+  const sentenceProfiles = segments.map((seg) => ({
+    ...analyzeSentenceDelivery(src16k, SR_16K, seg.text, seg.startSec, seg.endSec),
+    pauseAfterSec: seg.pauseAfterSec || 0,
+  }));
+
+  const outSr = 24000;
+  const renderedParts = [];
+  let totalLen = 0;
+
+  if (matchProsody && sentenceProfiles[0].startSec > 0.08) {
+    const lead = Math.floor(sentenceProfiles[0].startSec * outSr);
+    renderedParts.push(new Float32Array(lead));
+    totalLen += lead;
+  }
+
+  for (let i = 0; i < sentenceProfiles.length; i++) {
+    const sp = sentenceProfiles[i];
+    postStatus(`Chatterbox-Turbo synthesizing ${i + 1}/${sentenceProfiles.length} (${chatterboxDeviceUsed.toUpperCase()})...`);
+    let seg = await synthesizeChatterboxClause(bundle, refCond, sp.text);
+    if (extraPitchShift && extraPitchShift !== 0 && seg.length > 0) {
+      seg = applyPitchShift(seg, extraPitchShift);
+    }
+    renderedParts.push(seg);
+    totalLen += seg.length;
+
+    if (i < sentenceProfiles.length - 1) {
+      const pauseSec = matchProsody ? Math.max(0.14, sp.pauseAfterSec || 0.24) : 0.22;
+      const sil = Math.floor(pauseSec * outSr);
+      renderedParts.push(new Float32Array(sil));
+      totalLen += sil;
+    }
+  }
+
+  if (matchProsody) {
+    const trailSec = Math.max(0, totalSrcSec - sentenceProfiles[sentenceProfiles.length - 1].endSec);
+    if (trailSec > 0.05) {
+      const trail = Math.floor(trailSec * outSr);
+      renderedParts.push(new Float32Array(trail));
+      totalLen += trail;
+    }
+  }
+
+  const combined = new Float32Array(totalLen);
+  let offset = 0;
+  for (const p of renderedParts) {
+    combined.set(p, offset);
+    offset += p.length;
+  }
+
+  return {
+    samples: combined,
+    sampleRate: outSr,
+    prosody: { ...overallProsody, sentences: sentenceProfiles },
+    transcript,
+    backend: `${whisperDeviceUsed.toUpperCase()} / ${chatterboxDeviceUsed.toUpperCase()}`,
+  };
+}
+
+async function loadRvcSession(filename) {
+  const cacheKey = `rvc:${filename}`;
+  if (sessionCache.has(cacheKey)) return sessionCache.get(cacheKey);
+  const bytes = await fetchUrlBytesWithCache(`${HF_RVC_BASE}/${filename}`, filename);
+  const sess = await ort.InferenceSession.create(bytes, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+  });
+  sessionCache.set(cacheKey, sess);
+  return sess;
+}
+
+async function runRvcV2(src16k, voiceFile, pitchShift) {
+  const chosenFile = voiceFile || 'woman_1.onnx';
+  postStatus(`Loading RVC v2 (ContentVec-768 + ${chosenFile}, cached once)...`);
+  const [vecSess, rvcSess] = await Promise.all([
+    loadRvcSession('vec-768-layer-12.onnx'),
+    loadRvcSession(chosenFile),
+  ]);
+
+  postStatus('Extracting ContentVec-768 speech features...');
+  const srcNorm = peakNormalize(src16k, 0.9, 6);
+  const vecInName = vecSess.inputNames[0];
+  let vecOut;
+  try {
+    vecOut = await vecSess.run({
+      [vecInName]: new ort.Tensor('float32', srcNorm, [1, 1, srcNorm.length]),
+    });
+  } catch {
+    vecOut = await vecSess.run({
+      [vecInName]: new ort.Tensor('float32', srcNorm, [1, srcNorm.length]),
+    });
+  }
+
+  const featsTensor = vecOut[vecSess.outputNames[0]];
+  const t50 = featsTensor.dims[1];
+  const featDim = featsTensor.dims[2];
+
+  // Upsample ContentVec 50 Hz -> 100 Hz (2x repeat) to match RVC pitch frame rate
+  const t100 = t50 * 2;
+  postStatus('Extracting pitch contour (100 Hz F0)...');
+  const pitchObj = extractRvcPitch(srcNorm, SR_16K, 160, pitchShift || 0);
+  const tFinal = Math.min(t100, pitchObj.frames);
+
+  const phone = new Float32Array(tFinal * featDim);
+  for (let t = 0; t < tFinal; t++) {
+    const srcFrame = Math.min(t50 - 1, t >> 1);
+    const srcOff = srcFrame * featDim;
+    const dstOff = t * featDim;
+    for (let d = 0; d < featDim; d++) {
+      phone[dstOff + d] = featsTensor.data[srcOff + d];
+    }
+  }
+
+  const pitchSlice = pitchObj.pitch.subarray(0, tFinal);
+  const pitchfSlice = pitchObj.pitchf.subarray(0, tFinal);
+  const rnd = new Float32Array(192 * tFinal);
+  for (let i = 0; i < rnd.length; i += 2) {
+    const u1 = Math.max(1e-7, Math.random());
+    const u2 = Math.random();
+    const r = Math.sqrt(-2 * Math.log(u1));
+    rnd[i] = r * Math.cos(2 * Math.PI * u2);
+    if (i + 1 < rnd.length) rnd[i + 1] = r * Math.sin(2 * Math.PI * u2);
+  }
+
+  postStatus(`Synthesizing with RVC v2 (${chosenFile.replace('.onnx', '')})...`);
+  const feeds = {
+    phone: new ort.Tensor('float32', phone, [1, tFinal, featDim]),
+    phone_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(tFinal)]), [1]),
+    pitch: new ort.Tensor('int64', pitchSlice, [1, tFinal]),
+    pitchf: new ort.Tensor('float32', pitchfSlice, [1, tFinal]),
+    ds: new ort.Tensor('int64', BigInt64Array.from([0n]), [1]),
+    rnd: new ort.Tensor('float32', rnd, [1, 192, tFinal]),
+  };
+
+  const rvcOut = await rvcSess.run(feeds);
+  const audio = new Float32Array(rvcOut[rvcSess.outputNames[0]].data);
+
+  // Auto-detect output sample rate (32k / 40k / 48k) from samples-per-10ms-frame
+  const estSr = audio.length / Math.max(0.01, tFinal * 0.01);
+  const sampleRate = estSr > 44000 ? 48000 : estSr > 36000 ? 40000 : 32000;
+  return { samples: audio, sampleRate };
+}
+
 self.onmessage = async (event) => {
   const {
     type,
@@ -824,6 +1347,7 @@ self.onmessage = async (event) => {
     noiseGate,
     sttLang,
     sttVoice,
+    rvcVoice,
     matchProsody,
   } = event.data;
 
@@ -872,6 +1396,52 @@ self.onmessage = async (event) => {
           prosody: result.prosody,
           transcript: result.transcript,
           backend: `${whisperDeviceUsed.toUpperCase()} / ${kokoroDeviceUsed.toUpperCase()}`,
+        },
+        [cleanOut.buffer],
+      );
+      return;
+    }
+
+    if (modelId === 'chatterbox_turbo') {
+      const ref24 = conditionSpeechAudio(new Float32Array(refSamples), 24000);
+      const result = await runChatterboxTurboPipeline(
+        working,
+        ref24,
+        refKey || 'default',
+        sttLang || 'en-US',
+        Boolean(matchProsody),
+        pitchShift,
+      );
+      const cleanOut = peakNormalize(result.samples, 0.9, 6);
+      self.postMessage(
+        {
+          type: 'done',
+          id,
+          samples: cleanOut.buffer,
+          sampleRate: result.sampleRate,
+          prosody: result.prosody,
+          transcript: result.transcript,
+          backend: result.backend,
+        },
+        [cleanOut.buffer],
+      );
+      return;
+    }
+
+    if (modelId === 'rvc_v2') {
+      if (noiseGate) {
+        postStatus('Stripping background noise...');
+        working = applyNoiseGate(working);
+      }
+      const result = await runRvcV2(working, rvcVoice || 'woman_1.onnx', pitchShift || 0);
+      const cleanOut = peakNormalize(result.samples, 0.9, 6);
+      self.postMessage(
+        {
+          type: 'done',
+          id,
+          samples: cleanOut.buffer,
+          sampleRate: result.sampleRate,
+          backend: 'RVC v2 WASM',
         },
         [cleanOut.buffer],
       );

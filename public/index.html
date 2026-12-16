@@ -76,10 +76,16 @@
 </head>
 <body>
   <div class="container">
-    <div class="badge">100% Client-Side • Zero Server Audio • 5 Local Voice Engines</div>
+    <div class="badge">100% Client-Side • Zero Server Audio • 7 Local Voice Engines</div>
     <h1>Voice Anonymizer Lab</h1>
     <p class="subtitle">
-      Compare 4 local ONNX Neural Voice Conversion models + Prosody-Guided STT/TTS directly in your browser. Test Urdu, English, or any language—your raw voice never leaves your device.
+      Compare 7 local ONNX voice engines (Whisper + Kokoro-82M, Chatterbox-Turbo, RVC v2, FACodec, kNN-VC, TriAAN-VC, OpenVoice v2) directly in your browser. Your raw voice never leaves your device.
+      <span style="display:block;margin-top:6px;font-size:12px;color:#94a3b8;">
+        Want to also try heavy Desktop-GPU models online?
+        <a href="https://huggingface.co/spaces/Plachta/Seed-VC" target="_blank" rel="noopener noreferrer" style="color:#6ee7b7;text-decoration:underline;">Seed-VC Online Playground ↗</a>
+        &nbsp;•&nbsp;
+        <a href="https://huggingface.co/spaces/ResembleAI/chatterbox-turbo-demo" target="_blank" rel="noopener noreferrer" style="color:#6ee7b7;text-decoration:underline;">Chatterbox-Turbo Space ↗</a>
+      </span>
     </p>
 
     <div class="stack">
@@ -155,6 +161,28 @@
           </label>
         </div>
 
+        <!-- RVC v2 Pre-trained Voice Options -->
+        <div id="rvcOptionsWrap" class="hidden">
+          <label class="muted" style="display:block;margin-top:0;">RVC v2 Pre-trained Voice (40 kHz)</label>
+          <select id="rvcVoiceSelect">
+            <option value="woman_1.onnx">Female Voice 1 (Studio Clean)</option>
+            <option value="woman_2.onnx">Female Voice 2 (Warm)</option>
+            <option value="woman_3.onnx">Female Voice 3 (Clear)</option>
+            <option value="woman_4.onnx">Female Voice 4 (Soft)</option>
+            <option value="lana.onnx">Female Voice 5 (Expressive)</option>
+            <option value="drake.onnx">Male Voice 1 (Deep)</option>
+            <option value="donaldtrump.onnx">Male Voice 2 (Distinctive)</option>
+          </select>
+
+          <div style="margin-top:14px;">
+            <div class="slider-label">
+              <span>Pitch Shift (use +12 for Male→Female, -12 for Female→Male)</span>
+              <span id="rvcPitchVal" class="mono">0 st</span>
+            </div>
+            <input id="rvcPitchRange" type="range" min="-12" max="12" step="1" value="0" />
+          </div>
+        </div>
+
         <!-- STT / TTS Options (runs 100% behind the scenes on Convert) -->
         <div id="sttTtsOptionsWrap" class="hidden">
           <div class="grid-2" style="margin-top:0;">
@@ -168,9 +196,17 @@
                 <option value="ar-SA">Arabic</option>
               </select>
             </div>
-            <div>
+            <div id="kokoroVoiceWrap">
               <label class="muted" style="display:block;margin-top:0;">Human-Like Synthetic Voice (Kokoro-82M)</label>
               <select id="sttVoiceSelect"></select>
+            </div>
+            <div id="chatterboxVoiceWrap" class="hidden">
+              <label class="muted" style="display:block;margin-top:0;">Target Voice to Clone (Chatterbox-Turbo)</label>
+              <select id="chatterboxTargetVoice">
+                <option value="aria">Aria (Reference Voice 1)</option>
+                <option value="sonia">Sonia (Reference Voice 2)</option>
+                <option value="custom">Custom Reference Audio File...</option>
+              </select>
             </div>
           </div>
 
