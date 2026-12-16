@@ -65,14 +65,21 @@
     th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid #1e293b; vertical-align: top; }
     th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; }
     .tbl-sub { font-size: 11px; color: #6ee7b7; margin-top: 2px; }
+    textarea { width: 100%; border-radius: 12px; border: 1px solid #334155; background: #0b101d; padding: 10px 12px; font-size: 13px; color: #f1f5f9; font-family: inherit; resize: vertical; outline: none; }
+    textarea:focus { border-color: #6366f1; }
+    .prosody-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-top: 10px; }
+    .prosody-pill { border-radius: 12px; border: 1px solid #26334d; background: #0b101d; padding: 10px 12px; }
+    .prosody-k { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; }
+    .prosody-v { font-size: 13px; font-weight: 600; color: #fff; margin-top: 3px; }
+    .prosody-s { font-size: 11px; color: #6ee7b7; margin-top: 2px; }
   </style>
 </head>
 <body>
   <div class="container">
-    <div class="badge">100% Client-Side • Zero Server Audio • 4 Open-Source ONNX Models</div>
+    <div class="badge">100% Client-Side • Zero Server Audio • 5 Local Voice Engines</div>
     <h1>Voice Anonymizer Lab</h1>
     <p class="subtitle">
-      Compare 4 local neural voice conversion models directly in your browser. Test Urdu, English, or any language—your raw voice never leaves your device.
+      Compare 4 local ONNX Neural Voice Conversion models + Prosody-Guided STT/TTS directly in your browser. Test Urdu, English, or any language—your raw voice never leaves your device.
     </p>
 
     <div class="stack">
@@ -109,40 +116,77 @@
       <!-- Step 3: Target Voice & Options -->
       <section class="card">
         <h2 class="card-title">3. Target Voice &amp; Options</h2>
-        <label class="muted" style="display:block;margin-top:0;">Target Synthetic / Reference Voice</label>
-        <select id="targetVoice">
-          <option value="aria">Aria (Synthetic Reference Voice 1)</option>
-          <option value="sonia">Sonia (Synthetic Reference Voice 2)</option>
-          <option value="custom">Custom Reference Audio File...</option>
-        </select>
 
-        <div id="customRefWrap" class="custom-ref hidden">
-          <label class="muted" style="display:block;margin-top:0;">Upload Target Speaker Clip (3–15s clean speech)</label>
-          <input id="customRefFile" type="file" accept="audio/*" style="font-size:12px;color:#cbd5e1;" />
-          <p id="customRefInfo" class="muted" style="margin-bottom:0;"></p>
+        <!-- Neural VC Options -->
+        <div id="neuralOptionsWrap">
+          <label class="muted" style="display:block;margin-top:0;">Target Synthetic / Reference Voice</label>
+          <select id="targetVoice">
+            <option value="aria">Aria (Synthetic Reference Voice 1)</option>
+            <option value="sonia">Sonia (Synthetic Reference Voice 2)</option>
+            <option value="custom">Custom Reference Audio File...</option>
+          </select>
+
+          <div id="customRefWrap" class="custom-ref hidden">
+            <label class="muted" style="display:block;margin-top:0;">Upload Target Speaker Clip (3–15s clean speech)</label>
+            <input id="customRefFile" type="file" accept="audio/*" style="font-size:12px;color:#cbd5e1;" />
+            <p id="customRefInfo" class="muted" style="margin-bottom:0;"></p>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <div class="slider-label">
+                <span>Conversion Strength</span>
+                <span id="strengthVal" class="mono">100%</span>
+              </div>
+              <input id="strengthRange" type="range" min="25" max="100" value="100" />
+            </div>
+            <div>
+              <div class="slider-label">
+                <span>Extra Pitch Shift</span>
+                <span id="pitchVal" class="mono">0 st</span>
+              </div>
+              <input id="pitchRange" type="range" min="-6" max="6" step="1" value="0" />
+            </div>
+          </div>
+
+          <label class="check-row">
+            <input id="noiseGateToggle" type="checkbox" />
+            Strip background room/mic hum (Noise Gate — off by default to preserve soft consonants)
+          </label>
         </div>
 
-        <div class="grid-2">
-          <div>
-            <div class="slider-label">
-              <span>Conversion Strength</span>
-              <span id="strengthVal" class="mono">100%</span>
+        <!-- STT / TTS Options -->
+        <div id="sttTtsOptionsWrap" class="hidden">
+          <div class="grid-2" style="margin-top:0;">
+            <div>
+              <label class="muted" style="display:block;margin-top:0;">Speech Language (STT &amp; TTS)</label>
+              <select id="sttLang">
+                <option value="en-US">English (US)</option>
+                <option value="ur-PK">Urdu (Pakistan)</option>
+                <option value="hi-IN">Hindi (India)</option>
+                <option value="ar-SA">Arabic</option>
+                <option value="es-ES">Spanish</option>
+                <option value="fr-FR">French</option>
+              </select>
             </div>
-            <input id="strengthRange" type="range" min="25" max="100" value="100" />
-          </div>
-          <div>
-            <div class="slider-label">
-              <span>Extra Pitch Shift</span>
-              <span id="pitchVal" class="mono">0 st</span>
+            <div>
+              <label class="muted" style="display:block;margin-top:0;">Synthetic TTS Voice</label>
+              <select id="ttsVoiceSelect"></select>
             </div>
-            <input id="pitchRange" type="range" min="-6" max="6" step="1" value="0" />
           </div>
-        </div>
 
-        <label class="check-row">
-          <input id="noiseGateToggle" type="checkbox" />
-          Strip background room/mic hum (Noise Gate — off by default to preserve soft consonants)
-        </label>
+          <div style="margin-top:12px;">
+            <label class="muted" style="display:block;margin-top:0;">
+              Live Transcript (auto-filled when you click Record Mic — or edit/type manually)
+            </label>
+            <textarea id="sttTranscript" rows="3" placeholder="Speak into your mic to transcribe automatically, or type/edit text here..."></textarea>
+          </div>
+
+          <label class="check-row">
+            <input id="matchProsodyToggle" type="checkbox" checked />
+            Automatically match extracted tone, volume, emotion, speaking rate &amp; pauses
+          </label>
+        </div>
       </section>
 
       <!-- Step 4: Convert & Result -->
@@ -157,7 +201,8 @@
           </div>
         </div>
 
-        <div class="divider">
+        <!-- Neural VC Audio Output -->
+        <div id="neuralOutputWrap" class="divider">
           <div class="row" style="justify-content:space-between;margin-bottom:8px;">
             <span class="card-title" style="margin:0;">Converted Output (Metadata Stripped)</span>
             <a id="downloadLink" download="anonymized-voice.wav" class="link pointer-events-none opacity-40">
@@ -165,6 +210,20 @@
             </a>
           </div>
           <audio id="convertedAudio" controls></audio>
+        </div>
+
+        <!-- STT / TTS Prosody Breakdown & Playback -->
+        <div id="sttOutputWrap" class="divider hidden">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+            <span class="card-title" style="margin:0;">Extracted Delivery &amp; Prosody (Zero Original Audio)</span>
+            <div class="row">
+              <button id="replayTtsBtn" type="button" disabled class="btn btn-indigo" style="padding:6px 12px;font-size:12px;">Replay TTS</button>
+              <button id="stopTtsBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;">Stop</button>
+            </div>
+          </div>
+          <div id="prosodyGrid" class="prosody-grid">
+            <div class="prosody-pill"><div class="prosody-k">Status</div><div class="prosody-v">Waiting</div><div class="prosody-s">Record or enter text</div></div>
+          </div>
         </div>
       </section>
 

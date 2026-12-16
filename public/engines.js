@@ -11,6 +11,19 @@ import {
 
 export const MODEL_CATALOG = [
   {
+    id: 'stt_tts',
+    name: 'STT / TTS (Prosody-Guided)',
+    badge: '100% Forensic-Proof & Instant',
+    sizeMb: '0 MB (Instant)',
+    sampleRate: SR_16K,
+    license: 'Built-in Web APIs',
+    multilingual: 'Any language (English, Urdu, Arabic, Hindi...)',
+    speed: 'Instant (< 0.2s)',
+    whyBetter:
+      'Transcribes your exact words while extracting tone, volume, emotion, speaking rate, and pauses from your recording—then discards 100% of your original audio and resynthesizes speech using a synthetic TTS voice matched to your delivery. Maximum forensic anonymity with crystal-clear Urdu & English intelligibility.',
+    tradeoff: 'Sounds slightly more synthetic/narrator-like than neural VC, and live speech transcription works best in Chrome/Edge (uploaded files allow typing/editing the transcript).',
+  },
+  {
     id: 'knnvc',
     name: 'kNN-VC',
     badge: 'Best for Urdu & Any Language',

@@ -496,3 +496,159 @@ export function encodeCleanWav(samples, sampleRate = OV2_SR) {
 
   return new Blob([buffer], { type: 'audio/wav' });
 }
+
+/**
+ * Analyzes a 16 kHz speech waveform + transcript to extract:
+ * - speaking rate (WPM & TTS rate multiplier)
+ * - volume / energy (dB, label, TTS volume)
+ * - pitch / tone (median Hz, variance, TTS pitch)
+ * - inferred emotion/delivery style
+ * - silence pauses (count, durations in ms)
+ */
+export function analyzeSpeechProsody(samples16k, sr = SR_16K, transcript = '') {
+  const n = samples16k.length;
+  const totalSec = Math.max(0.1, n / sr);
+
+  // 1. Frame-level RMS energy (20ms frames) for volume & pause detection
+  const frameSize = Math.floor(sr * 0.02); // 320 samples
+  const numFrames = Math.floor(n / frameSize);
+  const frameRms = new Float32Array(numFrames);
+  let peakRms = 0;
+  let sumSq = 0;
+  for (let f = 0; f < numFrames; f++) {
+    let s = 0;
+    const base = f * frameSize;
+    for (let i = 0; i < frameSize; i++) {
+      const v = samples16k[base + i];
+      s += v * v;
+    }
+    const r = Math.sqrt(s / frameSize);
+    frameRms[f] = r;
+    if (r > peakRms) peakRms = r;
+    sumSq += s;
+  }
+
+  const overallRms = Math.sqrt(sumSq / Math.max(1, n));
+  const volumeDb = Math.round(20 * Math.log10(Math.max(1e-5, overallRms)));
+  const silenceThresh = Math.max(0.012, peakRms * 0.14);
+
+  // Detect pauses (>= 260ms of silence between speech)
+  const pauses = [];
+  let activeFrames = 0;
+  let inSpeech = false;
+  let silenceStart = -1;
+  for (let f = 0; f < numFrames; f++) {
+    if (frameRms[f] >= silenceThresh) {
+      activeFrames++;
+      if (!inSpeech) {
+        if (silenceStart >= 0) {
+          const pauseMs = (f - silenceStart) * 20;
+          if (pauseMs >= 260) {
+            pauses.push({ atSec: Number(((silenceStart * 20) / 1000).toFixed(2)), durationMs: pauseMs });
+          }
+          silenceStart = -1;
+        }
+        inSpeech = true;
+      }
+    } else if (inSpeech) {
+      inSpeech = false;
+      silenceStart = f;
+    }
+  }
+
+  const activeSec = Math.max(0.25, (activeFrames * 20) / 1000);
+
+  // 2. Pitch / Tone contour via autocorrelation F0
+  const hop = 160;
+  const minLag = Math.floor(sr / 450);
+  const maxLag = Math.floor(sr / 75);
+  const winLen = maxLag * 2 + 1;
+  const f0Values = [];
+  for (let pos = 0; pos + winLen < n; pos += hop * 2) {
+    let mean = 0;
+    for (let i = 0; i < winLen; i++) mean += samples16k[pos + i];
+    mean /= winLen;
+    let energy = 0;
+    for (let i = 0; i < winLen; i++) {
+      const d = samples16k[pos + i] - mean;
+      energy += d * d;
+    }
+    if (energy < 1e-4) continue;
+    let bestLag = -1;
+    let bestCorr = 0;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let dot = 0;
+      const lim = winLen - lag;
+      for (let i = 0; i < lim; i++) {
+        dot += (samples16k[pos + i] - mean) * (samples16k[pos + i + lag] - mean);
+      }
+      const corr = dot / (energy + 1e-8);
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+    if (bestCorr > 0.38 && bestLag > 0) {
+      f0Values.push(sr / bestLag);
+    }
+  }
+
+  let medianPitchHz = 155;
+  let pitchSpreadHz = 20;
+  if (f0Values.length > 2) {
+    f0Values.sort((a, b) => a - b);
+    medianPitchHz = Math.round(f0Values[Math.floor(f0Values.length / 2)]);
+    const p25 = f0Values[Math.floor(f0Values.length * 0.25)];
+    const p75 = f0Values[Math.floor(f0Values.length * 0.75)];
+    pitchSpreadHz = Math.round(p75 - p25);
+  }
+
+  // 3. Speaking rate
+  const words = transcript.trim() ? transcript.trim().split(/\s+/).filter(Boolean) : [];
+  const wpm = words.length > 0 ? Math.round((words.length / activeSec) * 60) : 135;
+  const ttsRate = Number(Math.max(0.75, Math.min(1.45, wpm / 145)).toFixed(2));
+
+  // 4. Volume, Tone, and Emotion labels
+  const volumeLabel = volumeDb > -14 ? 'Loud / Emphatic' : volumeDb < -26 ? 'Soft / Quiet' : 'Normal';
+  const ttsVolume = Number(Math.max(0.45, Math.min(1.0, (volumeDb + 36) / 24)).toFixed(2));
+
+  const toneLabel =
+    pitchSpreadHz > 55
+      ? 'Very Expressive'
+      : medianPitchHz > 200
+        ? 'Bright / High'
+        : medianPitchHz < 125
+          ? 'Deep / Low'
+          : 'Balanced';
+  const ttsPitch = Number(Math.max(0.7, Math.min(1.35, 0.85 + (medianPitchHz - 120) / 300)).toFixed(2));
+
+  let emotion = 'Neutral / Conversational';
+  if (volumeDb < -26 && wpm < 125) {
+    emotion = 'Calm / Soft-Spoken';
+  } else if (pitchSpreadHz > 50 && wpm > 155) {
+    emotion = 'Excited / Energetic';
+  } else if (volumeDb > -14 && wpm > 145) {
+    emotion = 'Urgent / Assertive';
+  } else if (pitchSpreadHz < 18 && wpm < 120) {
+    emotion = 'Serious / Measured';
+  } else if (pitchSpreadHz > 40) {
+    emotion = 'Expressive / Warm';
+  }
+
+  return {
+    totalSec: Number(totalSec.toFixed(1)),
+    activeSec: Number(activeSec.toFixed(1)),
+    wordCount: words.length,
+    wpm,
+    ttsRate,
+    volumeDb,
+    volumeLabel,
+    ttsVolume,
+    medianPitchHz,
+    pitchSpreadHz,
+    toneLabel,
+    ttsPitch,
+    emotion,
+    pauses,
+  };
+}

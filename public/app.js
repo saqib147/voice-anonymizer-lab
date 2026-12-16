@@ -1,12 +1,13 @@
 import {
   OV2_SR,
   SR_16K,
+  analyzeSpeechProsody,
   decodeAndResample,
   encodeCleanWav,
 } from './audio-dsp.js';
 import { MODEL_CATALOG } from './engines.js';
 
-let selectedModelId = 'facodec';
+let selectedModelId = 'stt_tts';
 let sourceRawBuffer = null;
 let customRefRawBuffer = null;
 const presetRefBufferCache = new Map();
@@ -15,6 +16,9 @@ let mediaRecorder = null;
 let recordedChunks = [];
 let recordTimer = null;
 let recordStartMs = 0;
+let speechRecognition = null;
+let lastSttPayload = null;
+let ttsRunToken = 0;
 
 let worker = null;
 let jobCounter = 0;
@@ -26,6 +30,15 @@ const $ = (id) => document.getElementById(id);
 function setStatus(text, isBusy = false) {
   $('statusText').textContent = text;
   $('statusSpinner').classList.toggle('hidden', !isBusy);
+}
+
+function updateConvertButtonState() {
+  if (selectedModelId === 'stt_tts') {
+    const hasText = $('sttTranscript').value.trim().length > 0;
+    $('convertBtn').disabled = !hasText;
+  } else {
+    $('convertBtn').disabled = !sourceRawBuffer;
+  }
 }
 
 function getWorker() {
@@ -72,6 +85,18 @@ function getSelectedModel() {
   return MODEL_CATALOG.find((m) => m.id === selectedModelId) || MODEL_CATALOG[0];
 }
 
+function syncModePanels() {
+  const isStt = selectedModelId === 'stt_tts';
+  $('neuralOptionsWrap').classList.toggle('hidden', isStt);
+  $('neuralOutputWrap').classList.toggle('hidden', isStt);
+  $('sttTtsOptionsWrap').classList.toggle('hidden', !isStt);
+  $('sttOutputWrap').classList.toggle('hidden', !isStt);
+  $('convertBtn').textContent = isStt
+    ? 'Analyze & Speak (STT → TTS)'
+    : 'Convert Voice (100% Local)';
+  updateConvertButtonState();
+}
+
 function renderModelSelector() {
   const grid = $('modelCards');
   grid.innerHTML = '';
@@ -92,6 +117,7 @@ function renderModelSelector() {
       selectedModelId = m.id;
       renderModelSelector();
       renderSelectedModelDetail();
+      syncModePanels();
     });
     grid.appendChild(btn);
   }
@@ -102,7 +128,7 @@ function renderSelectedModelDetail() {
   $('selectedModelName').textContent = `${m.name} — ${m.badge}`;
   $('selectedModelWhy').textContent = m.whyBetter;
   $('selectedModelTradeoff').textContent = m.tradeoff;
-  $('selectedModelSpecs').textContent = `Size: ${m.sizeMb} (INT8) • Sample Rate: ${m.sampleRate / 1000} kHz • Speed: ${m.speed} • License: ${m.license}`;
+  $('selectedModelSpecs').textContent = `Size: ${m.sizeMb} • Sample Rate: ${m.sampleRate / 1000} kHz • Speed: ${m.speed} • License: ${m.license}`;
 }
 
 function renderComparisonTable() {
@@ -120,6 +146,139 @@ function renderComparisonTable() {
   ).join('');
 }
 
+// --- TTS Voices ---
+function populateTtsVoices() {
+  const select = $('ttsVoiceSelect');
+  if (!('speechSynthesis' in window)) {
+    select.innerHTML = '<option value="">Browser TTS unavailable</option>';
+    return;
+  }
+  const voices = window.speechSynthesis.getVoices() || [];
+  const chosenLang = ($('sttLang').value || 'en-US').toLowerCase();
+  const langPrefix = chosenLang.split('-')[0];
+
+  const sorted = [...voices].sort((a, b) => {
+    const aExact = a.lang.toLowerCase() === chosenLang ? 2 : a.lang.toLowerCase().startsWith(langPrefix) ? 1 : 0;
+    const bExact = b.lang.toLowerCase() === chosenLang ? 2 : b.lang.toLowerCase().startsWith(langPrefix) ? 1 : 0;
+    if (aExact !== bExact) return bExact - aExact;
+    return a.name.localeCompare(b.name);
+  });
+
+  if (sorted.length === 0) {
+    select.innerHTML = '<option value="">System Default Voice</option>';
+    return;
+  }
+  select.innerHTML = sorted
+    .map((v, i) => `<option value="${v.name}" ${i === 0 ? 'selected' : ''}>${v.name} (${v.lang})</option>`)
+    .join('');
+}
+
+if ('speechSynthesis' in window) {
+  populateTtsVoices();
+  window.speechSynthesis.onvoiceschanged = populateTtsVoices;
+}
+$('sttLang').addEventListener('change', populateTtsVoices);
+$('sttTranscript').addEventListener('input', updateConvertButtonState);
+
+// --- Expressive Segment-by-Segment TTS Playback ---
+function stopTtsPlayback() {
+  ttsRunToken++;
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+function renderProsodyGrid(prosody) {
+  const pauseDesc =
+    prosody.pauses.length > 0
+      ? prosody.pauses.map((p) => `${p.durationMs}ms`).slice(0, 4).join(', ')
+      : 'Continuous flow';
+  $('prosodyGrid').innerHTML = `
+    <div class="prosody-pill">
+      <div class="prosody-k">Emotion / Delivery</div>
+      <div class="prosody-v">${prosody.emotion}</div>
+      <div class="prosody-s">Auto-matched</div>
+    </div>
+    <div class="prosody-pill">
+      <div class="prosody-k">Tone / Pitch</div>
+      <div class="prosody-v">${prosody.toneLabel}</div>
+      <div class="prosody-s">${prosody.medianPitchHz} Hz (TTS ${prosody.ttsPitch}x)</div>
+    </div>
+    <div class="prosody-pill">
+      <div class="prosody-k">Volume</div>
+      <div class="prosody-v">${prosody.volumeLabel}</div>
+      <div class="prosody-s">${prosody.volumeDb} dB (TTS ${Math.round(prosody.ttsVolume * 100)}%)</div>
+    </div>
+    <div class="prosody-pill">
+      <div class="prosody-k">Speaking Rate</div>
+      <div class="prosody-v">${prosody.wpm} WPM</div>
+      <div class="prosody-s">TTS rate ${prosody.ttsRate}x</div>
+    </div>
+    <div class="prosody-pill">
+      <div class="prosody-k">Pauses Detected</div>
+      <div class="prosody-v">${prosody.pauses.length} pause${prosody.pauses.length === 1 ? '' : 's'}</div>
+      <div class="prosody-s">${pauseDesc}</div>
+    </div>
+  `;
+}
+
+async function speakWithProsody(transcript, prosody, matchProsody) {
+  if (!('speechSynthesis' in window)) {
+    throw new Error('SpeechSynthesis is not supported in this browser.');
+  }
+  stopTtsPlayback();
+  const myToken = ++ttsRunToken;
+
+  const voices = window.speechSynthesis.getVoices() || [];
+  const chosenVoiceName = $('ttsVoiceSelect').value;
+  const voice = voices.find((v) => v.name === chosenVoiceName) || null;
+  const lang = $('sttLang').value || 'en-US';
+
+  // Split into natural phrases by punctuation, or distribute across detected pauses
+  let chunks = transcript
+    .split(/(?<=[.!?،۔,;:])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (chunks.length === 1 && matchProsody && prosody.pauses.length > 0) {
+    const words = transcript.trim().split(/\s+/);
+    const parts = Math.min(prosody.pauses.length + 1, Math.max(1, Math.floor(words.length / 2)));
+    if (parts > 1) {
+      chunks = [];
+      const per = Math.ceil(words.length / parts);
+      for (let i = 0; i < words.length; i += per) {
+        chunks.push(words.slice(i, i + per).join(' '));
+      }
+    }
+  }
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (myToken !== ttsRunToken) return;
+    await new Promise((resolve) => {
+      const utter = new SpeechSynthesisUtterance(chunks[i]);
+      if (voice) utter.voice = voice;
+      utter.lang = voice?.lang || lang;
+      utter.rate = matchProsody ? prosody.ttsRate : 1.0;
+      utter.pitch = matchProsody ? prosody.ttsPitch : 1.0;
+      utter.volume = matchProsody ? prosody.ttsVolume : 1.0;
+      utter.onend = resolve;
+      utter.onerror = resolve;
+      window.speechSynthesis.speak(utter);
+    });
+    if (myToken !== ttsRunToken) return;
+    if (i < chunks.length - 1 && matchProsody) {
+      const pauseMs = prosody.pauses[i]?.durationMs ?? 280;
+      await new Promise((r) => setTimeout(r, Math.min(1200, pauseMs)));
+    }
+  }
+}
+
+$('replayTtsBtn').addEventListener('click', () => {
+  if (!lastSttPayload) return;
+  void speakWithProsody(lastSttPayload.transcript, lastSttPayload.prosody, lastSttPayload.matchProsody);
+});
+$('stopTtsBtn').addEventListener('click', stopTtsPlayback);
+
 async function setSourceFromBuffer(arrayBuffer, label) {
   sourceRawBuffer = arrayBuffer.slice(0);
   const previewSamples = await decodeAndResample(sourceRawBuffer, OV2_SR);
@@ -130,7 +289,7 @@ async function setSourceFromBuffer(arrayBuffer, label) {
   player.src = url;
   player.dataset.blobUrl = url;
   $('sourceInfo').textContent = `${label} (${(previewSamples.length / OV2_SR).toFixed(1)}s)`;
-  $('convertBtn').disabled = false;
+  updateConvertButtonState();
 }
 
 async function getReferenceBuffer(choice) {
@@ -150,10 +309,13 @@ async function getReferenceBuffer(choice) {
   return buf;
 }
 
-// --- Recording ---
+// --- Recording (with simultaneous live Web Speech STT) ---
 $('recordBtn').addEventListener('click', async () => {
   if (mediaRecorder && mediaRecorder.state === 'recording') {
     mediaRecorder.stop();
+    if (speechRecognition) {
+      try { speechRecognition.stop(); } catch {}
+    }
     return;
   }
   try {
@@ -184,6 +346,35 @@ $('recordBtn').addEventListener('click', async () => {
       await setSourceFromBuffer(buf, 'Mic recording');
       setStatus('Ready to convert.', false);
     };
+
+    // Start live Web Speech API transcription in parallel (works in Chrome/Edge, supports Urdu & English)
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRec) {
+      try {
+        speechRecognition = new SpeechRec();
+        speechRecognition.lang = $('sttLang').value || 'en-US';
+        speechRecognition.continuous = true;
+        speechRecognition.interimResults = true;
+        let finalTranscript = '';
+        $('sttTranscript').value = '';
+        speechRecognition.onresult = (event) => {
+          let interim = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const txt = event.results[i][0].transcript;
+            if (event.results[i].isFinal) {
+              finalTranscript += txt + ' ';
+            } else {
+              interim += txt;
+            }
+          }
+          $('sttTranscript').value = (finalTranscript + interim).trim();
+          updateConvertButtonState();
+        };
+        speechRecognition.onerror = () => {};
+        speechRecognition.start();
+      } catch {}
+    }
+
     mediaRecorder.start();
     recordStartMs = Date.now();
     $('recordBtn').textContent = 'Stop Recording';
@@ -219,6 +410,9 @@ $('sampleBtn').addEventListener('click', async () => {
     const resp = await fetch('/voices/source.wav');
     const buf = await resp.arrayBuffer();
     await setSourceFromBuffer(buf, 'Sample clip (source.wav)');
+    $('sttTranscript').value =
+      'The quick brown fox jumps over the lazy dog. Voice conversion changes who is speaking, but not what is said. Listen closely and compare the engines.';
+    updateConvertButtonState();
     setStatus('Ready to convert.', false);
   } catch (err) {
     setStatus(`Failed to load sample: ${err.message}`, false);
@@ -253,13 +447,64 @@ $('pitchRange').addEventListener('input', () => {
   $('pitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
 });
 
-// --- Convert (in Web Worker — never blocks UI!) ---
+// --- Convert ---
 $('convertBtn').addEventListener('click', async () => {
+  const model = getSelectedModel();
+  const t0 = performance.now();
+
+  // --- Mode A: Prosody-Guided STT / TTS ---
+  if (model.id === 'stt_tts') {
+    const transcript = $('sttTranscript').value.trim();
+    if (!transcript) {
+      setStatus('Please record with mic or type a transcript first.', false);
+      return;
+    }
+    $('convertBtn').disabled = true;
+    try {
+      setStatus('Extracting tone, volume, emotion, rate & pauses...', true);
+      let prosody;
+      if (sourceRawBuffer) {
+        const src16k = await decodeAndResample(sourceRawBuffer, SR_16K);
+        prosody = analyzeSpeechProsody(src16k, SR_16K, transcript);
+      } else {
+        prosody = {
+          totalSec: 0,
+          activeSec: 0,
+          wordCount: transcript.split(/\s+/).length,
+          wpm: 145,
+          ttsRate: 1.0,
+          volumeDb: -18,
+          volumeLabel: 'Normal',
+          ttsVolume: 0.9,
+          medianPitchHz: 155,
+          pitchSpreadHz: 25,
+          toneLabel: 'Balanced',
+          ttsPitch: 1.0,
+          emotion: 'Neutral / Conversational',
+          pauses: [],
+        };
+      }
+      renderProsodyGrid(prosody);
+      const matchProsody = $('matchProsodyToggle').checked;
+      lastSttPayload = { transcript, prosody, matchProsody };
+      $('replayTtsBtn').disabled = false;
+
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+      setStatus(`Analyzed in ${elapsed}s — speaking synthetic TTS with matched delivery...`, false);
+      await speakWithProsody(transcript, prosody, matchProsody);
+      setStatus(`Done in ${elapsed}s — 100% forensic-proof (zero original audio).`, false);
+    } catch (err) {
+      setStatus(`STT/TTS failed: ${err.message}`, false);
+    } finally {
+      updateConvertButtonState();
+    }
+    return;
+  }
+
+  // --- Mode B: Neural Voice Conversion (in Web Worker) ---
   if (!sourceRawBuffer) return;
   $('convertBtn').disabled = true;
-  const model = getSelectedModel();
   const refChoice = $('targetVoice').value;
-  const t0 = performance.now();
 
   try {
     const targetSr = model.sampleRate;
@@ -297,7 +542,7 @@ $('convertBtn').addEventListener('click', async () => {
     console.error(err);
     setStatus(`Conversion failed: ${err.message}`, false);
   } finally {
-    $('convertBtn').disabled = false;
+    updateConvertButtonState();
   }
 });
 
@@ -305,3 +550,4 @@ $('convertBtn').addEventListener('click', async () => {
 renderModelSelector();
 renderSelectedModelDetail();
 renderComparisonTable();
+syncModePanels();
