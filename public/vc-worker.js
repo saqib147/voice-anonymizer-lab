@@ -78,6 +78,9 @@ async function getTransformers() {
   if (transformersModule) return transformersModule;
   transformersModule = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.2');
   transformersModule.env.allowLocalModels = false;
+  if (transformersModule.env.backends?.onnx) {
+    transformersModule.env.backends.onnx.logLevel = 'error';
+  }
   return transformersModule;
 }
 
@@ -771,7 +774,22 @@ self.onmessage = async (event) => {
   // Background pre-warm so Whisper + Kokoro are already hot in GPU/RAM before Convert is clicked
   if (type === 'warmup') {
     if (modelId === 'stt_tts') {
-      Promise.all([getWhisper(true), getKokoro(true)]).catch(() => {});
+      self.postMessage({
+        type: 'warmup_status',
+        busy: true,
+        text: 'Pre-loading Whisper + Kokoro in background (one-time download, cached locally)...',
+      });
+      Promise.all([getWhisper(true), getKokoro(true)])
+        .then(() => {
+          self.postMessage({
+            type: 'warmup_status',
+            busy: false,
+            text: `Ready (${whisperDeviceUsed.toUpperCase()} / ${kokoroDeviceUsed.toUpperCase()}) — record or upload audio and click Convert.`,
+          });
+        })
+        .catch(() => {
+          self.postMessage({ type: 'warmup_status', busy: false, text: 'Ready. Click Convert to start.' });
+        });
     }
     return;
   }

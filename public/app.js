@@ -35,6 +35,9 @@ function getWorker() {
     const msg = event.data;
     if (msg.type === 'status') {
       setStatus(msg.text, true);
+    } else if (msg.type === 'warmup_status') {
+      // Only update status bar if a conversion isn't actively running
+      if (!activeJobResolve) setStatus(msg.text, Boolean(msg.busy));
     } else if (msg.type === 'done' && activeJobResolve) {
       const resolve = activeJobResolve;
       activeJobResolve = null;
