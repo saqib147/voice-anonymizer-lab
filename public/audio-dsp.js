@@ -558,13 +558,13 @@ export function analyzeSpeechProsody(samples16k, sr = SR_16K, transcript = '') {
 
   const activeSec = Math.max(0.25, (activeFrames * 20) / 1000);
 
-  // 2. Pitch / Tone contour via autocorrelation F0
+  // 2. Pitch / Tone contour via autocorrelation F0 (40ms step for 2x faster analysis)
   const hop = 160;
   const minLag = Math.floor(sr / 450);
   const maxLag = Math.floor(sr / 75);
   const winLen = maxLag * 2 + 1;
   const f0Values = [];
-  for (let pos = 0; pos + winLen < n; pos += hop * 2) {
+  for (let pos = 0; pos + winLen < n; pos += hop * 4) {
     let mean = 0;
     for (let i = 0; i < winLen; i++) mean += samples16k[pos + i];
     mean /= winLen;

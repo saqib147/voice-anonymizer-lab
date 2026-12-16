@@ -44,6 +44,7 @@ function getWorker() {
         sampleRate: msg.sampleRate,
         prosody: msg.prosody || null,
         transcript: msg.transcript || null,
+        backend: msg.backend || null,
       });
     } else if (msg.type === 'error' && activeJobReject) {
       const reject = activeJobReject;
@@ -421,7 +422,8 @@ $('convertBtn').addEventListener('click', async () => {
     dl.classList.remove('pointer-events-none', 'opacity-40');
 
     const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-    setStatus(`Done with ${model.name} in ${elapsed}s — 100% local in Web Worker.`, false);
+    const backendTag = result.backend ? ` [${result.backend}]` : '';
+    setStatus(`Done with ${model.name} in ${elapsed}s${backendTag} — 100% local in Web Worker.`, false);
   } catch (err) {
     console.error(err);
     setStatus(`Conversion failed: ${err.message}`, false);
@@ -430,9 +432,10 @@ $('convertBtn').addEventListener('click', async () => {
   }
 });
 
-// Initialize UI
+// Initialize UI & pre-warm STT/TTS models quietly in the background
 populateKokoroVoices();
 renderModelSelector();
 renderSelectedModelDetail();
 renderComparisonTable();
 syncModePanels();
+getWorker().postMessage({ type: 'warmup', modelId: 'stt_tts' });

@@ -48,7 +48,11 @@ const refFeatureCache = new Map();
 let triaanMelStats = null;
 let transformersModule = null;
 let whisperPipeline = null;
+let whisperLoadPromise = null;
+let whisperDeviceUsed = 'wasm';
 let kokoroInstance = null;
+let kokoroLoadPromise = null;
+let kokoroDeviceUsed = 'wasm';
 const ttsPipelineCache = new Map();
 
 const STT_TTS_LANG_MAP = {
@@ -77,23 +81,86 @@ async function getTransformers() {
   return transformersModule;
 }
 
-async function getKokoro() {
+async function getWhisper(silent = false) {
+  if (whisperPipeline) return whisperPipeline;
+  if (whisperLoadPromise) return whisperLoadPromise;
+
+  whisperLoadPromise = (async () => {
+    const { pipeline } = await getTransformers();
+    const device = await detectDevice();
+    if (!silent) {
+      postStatus(`Loading Whisper Base STT (${device.toUpperCase()}, cached once)...`);
+    }
+    if (device === 'webgpu') {
+      try {
+        whisperPipeline = await pipeline(
+          'automatic-speech-recognition',
+          'onnx-community/whisper-base',
+          {
+            dtype: {
+              encoder_model: 'fp32',
+              decoder_model_merged: 'q4',
+            },
+            device: 'webgpu',
+          },
+        );
+        whisperDeviceUsed = 'webgpu';
+        return whisperPipeline;
+      } catch {
+        // Fallback cleanly to WASM if WebGPU shader/memory fails
+      }
+    }
+    whisperPipeline = await pipeline(
+      'automatic-speech-recognition',
+      'onnx-community/whisper-base',
+      {
+        dtype: {
+          encoder_model: 'fp32',
+          decoder_model_merged: 'q8',
+        },
+        device: 'wasm',
+      },
+    );
+    whisperDeviceUsed = 'wasm';
+    return whisperPipeline;
+  })().catch((err) => {
+    whisperLoadPromise = null;
+    throw err;
+  });
+
+  return whisperLoadPromise;
+}
+
+async function getKokoro(silent = false) {
   if (kokoroInstance) return kokoroInstance;
-  const device = await detectDevice();
-  postStatus(`Loading Kokoro-82M human-like TTS (${device.toUpperCase()}, cached once)...`);
-  const { KokoroTTS } = await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm');
-  try {
-    kokoroInstance = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
-      dtype: device === 'webgpu' ? 'fp32' : 'q8',
-      device,
-    });
-  } catch {
-    kokoroInstance = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
-      dtype: 'q8',
-      device: 'wasm',
-    });
-  }
-  return kokoroInstance;
+  if (kokoroLoadPromise) return kokoroLoadPromise;
+
+  kokoroLoadPromise = (async () => {
+    const device = await detectDevice();
+    if (!silent) {
+      postStatus(`Loading Kokoro-82M human-like TTS (${device.toUpperCase()}, cached once)...`);
+    }
+    const { KokoroTTS } = await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm');
+    try {
+      kokoroInstance = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+        dtype: device === 'webgpu' ? 'fp32' : 'q8',
+        device,
+      });
+      kokoroDeviceUsed = device;
+    } catch {
+      kokoroInstance = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+        dtype: 'q8',
+        device: 'wasm',
+      });
+      kokoroDeviceUsed = 'wasm';
+    }
+    return kokoroInstance;
+  })().catch((err) => {
+    kokoroLoadPromise = null;
+    throw err;
+  });
+
+  return kokoroLoadPromise;
 }
 
 function normalizeForDedupe(str) {
@@ -148,36 +215,27 @@ function cleanAndDedupeSegments(rawSegments) {
 
 async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraPitchShift) {
   const cfg = STT_TTS_LANG_MAP[langCode] || STT_TTS_LANG_MAP['en-US'];
-  const { pipeline } = await getTransformers();
 
-  if (!whisperPipeline) {
-    postStatus('Loading Whisper Base STT (fp32 encoder, cached once)...');
-    whisperPipeline = await pipeline(
-      'automatic-speech-recognition',
-      'onnx-community/whisper-base',
-      {
-        dtype: {
-          encoder_model: 'fp32',
-          decoder_model_merged: 'q8',
-        },
-        device: 'wasm',
-      },
-    );
-  }
+  // Load Whisper + Kokoro in parallel so Kokoro is already warm the instant STT finishes
+  const [sttPipe, kokoro] = await Promise.all([
+    getWhisper(false),
+    cfg.useKokoro ? getKokoro(false) : Promise.resolve(null),
+  ]);
 
-  // Split audio at pauses (>= 450ms) so Whisper never stops early AND we capture exact pause durations
+  // Split for Whisper ONLY at long silences (>= 1600ms) so Whisper runs 1-2x instead of 10x
+  // (Whisper always pads every call to 30s internally, so fewer calls = 5-8x faster + better context)
   const totalSrcSec = src16k.length / SR_16K;
-  const islands = splitSpeechByPauses(src16k, SR_16K, 450, 160);
+  const islands = splitSpeechByPauses(src16k, SR_16K, 1600, 160);
   let segments = [];
 
   for (let idx = 0; idx < islands.length; idx++) {
     const island = islands[idx];
     postStatus(
       islands.length > 1
-        ? `Transcribing speech section ${idx + 1}/${islands.length}...`
-        : 'Transcribing speech with timing behind the scenes...',
+        ? `Transcribing section ${idx + 1}/${islands.length} (${whisperDeviceUsed.toUpperCase()})...`
+        : `Transcribing speech (${whisperDeviceUsed.toUpperCase()})...`,
     );
-    const sttOut = await whisperPipeline(island.samples, {
+    const sttOut = await sttPipe(island.samples, {
       language: cfg.whisperLang,
       task: 'transcribe',
       chunk_length_s: 30,
@@ -202,36 +260,24 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
         const s = Math.max(speechStart, island.startSec + (typeof localS === 'number' ? localS : 0));
         const e = Math.min(
           speechEnd,
-          island.startSec + (typeof localE === 'number' && localE > (localS || 0) ? localE : island.endSec - island.startSec),
+          island.startSec +
+            (typeof localE === 'number' && localE > (localS || 0)
+              ? localE
+              : island.endSec - island.startSec),
         );
-        const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
-        const dur = Math.max(0.15, e - s);
-        let cursor = s;
-        const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
-        for (const sub of subSentences) {
-          const subDur = (sub.length / totalChars) * dur;
-          islandSegs.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
-          cursor += subDur;
-        }
+        islandSegs.push({ text: txt, startSec: s, endSec: Math.max(s + 0.15, e) });
       }
     }
 
     if (islandSegs.length === 0) {
       const txt = (sttOut?.text || '').trim();
       if (txt) {
-        const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
-        let cursor = speechStart;
-        const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
-        for (const sub of subSentences) {
-          const subDur = (sub.length / totalChars) * speechDur;
-          islandSegs.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
-          cursor += subDur;
-        }
+        islandSegs.push({ text: txt, startSec: speechStart, endSec: speechEnd });
       }
     }
 
     if (islandSegs.length > 0) {
-      // Anchor first and last segment of this island to exact measured VAD speech boundaries
+      // Anchor first and last chunk of this island to exact measured VAD speech boundaries
       islandSegs[0].startSec = speechStart;
       islandSegs[islandSegs.length - 1].endSec = speechEnd;
       segments.push(...islandSegs);
@@ -239,6 +285,24 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
   }
 
   segments = cleanAndDedupeSegments(segments);
+
+  // Merge tiny back-to-back fragments (< 180ms gap and combined < 120 chars) for faster, smoother Kokoro synthesis
+  const mergedSegments = [];
+  for (const seg of segments) {
+    const prev = mergedSegments[mergedSegments.length - 1];
+    if (
+      prev &&
+      seg.startSec - prev.endSec < 0.18 &&
+      prev.text.length + seg.text.length < 120
+    ) {
+      prev.text = `${prev.text} ${seg.text}`.trim();
+      prev.endSec = Math.max(prev.endSec, seg.endSec);
+    } else {
+      mergedSegments.push({ ...seg });
+    }
+  }
+  segments = mergedSegments;
+
   const transcript = segments.map((s) => s.text).join(' ').trim();
   if (!transcript) {
     throw new Error('No speech detected in the recording. Please speak clearly and try again.');
@@ -256,8 +320,7 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
   let outSr = cfg.useKokoro ? 24000 : SR_16K;
   let totalLen = 0;
 
-  if (cfg.useKokoro) {
-    const kokoro = await getKokoro();
+  if (cfg.useKokoro && kokoro) {
     const chosenVoice = voiceId || cfg.defaultVoice || 'af_heart';
 
     // Preserve exact leading pause before the speaker starts
@@ -269,7 +332,9 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
 
     for (let i = 0; i < sentenceProfiles.length; i++) {
       const sp = sentenceProfiles[i];
-      postStatus(`Synthesizing sentence ${i + 1}/${sentenceProfiles.length} (${sp.emotion})...`);
+      postStatus(
+        `Synthesizing ${i + 1}/${sentenceProfiles.length} (${kokoroDeviceUsed.toUpperCase()} • ${sp.emotion})...`,
+      );
       const speed = matchProsody ? sp.kokoroSpeed : 1.0;
       const generated = await kokoro.generate(sp.text, {
         voice: chosenVoice,
@@ -312,6 +377,7 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
       }
     }
   } else {
+    const { pipeline } = await getTransformers();
     let ttsPipe = ttsPipelineCache.get(cfg.ttsModel);
     if (!ttsPipe) {
       postStatus(`Loading TTS voice (${cfg.ttsModel.split('/')[1]})...`);
@@ -688,6 +754,7 @@ async function runTriAAN(src16k, ref16k, refKey) {
 
 self.onmessage = async (event) => {
   const {
+    type,
     id,
     modelId,
     srcSamples,
@@ -700,6 +767,15 @@ self.onmessage = async (event) => {
     sttVoice,
     matchProsody,
   } = event.data;
+
+  // Background pre-warm so Whisper + Kokoro are already hot in GPU/RAM before Convert is clicked
+  if (type === 'warmup') {
+    if (modelId === 'stt_tts') {
+      Promise.all([getWhisper(true), getKokoro(true)]).catch(() => {});
+    }
+    return;
+  }
+
   try {
     const sr = modelId === 'openvoice' ? OV2_SR : SR_16K;
     let working = conditionSpeechAudio(new Float32Array(srcSamples), sr);
@@ -721,6 +797,7 @@ self.onmessage = async (event) => {
           sampleRate: result.sampleRate,
           prosody: result.prosody,
           transcript: result.transcript,
+          backend: `${whisperDeviceUsed.toUpperCase()} / ${kokoroDeviceUsed.toUpperCase()}`,
         },
         [cleanOut.buffer],
       );
