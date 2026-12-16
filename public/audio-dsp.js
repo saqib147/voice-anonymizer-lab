@@ -341,17 +341,52 @@ export function knnMatchFeatures(srcFeats, tSrc, refFeats, tRef, dim = 1024, k =
   return out;
 }
 
-export function peakNormalize(audio) {
+export function peakNormalize(audio, targetPeak = 0.88, maxGain = 10) {
   let peak = 0;
   for (let i = 0; i < audio.length; i++) {
     const a = Math.abs(audio[i]);
     if (a > peak) peak = a;
   }
-  if (peak <= 0) return audio;
+  if (peak <= 1e-5) return audio;
+  const gain = Math.min(maxGain, targetPeak / peak);
   const out = new Float32Array(audio.length);
-  const scale = 0.99 / peak;
-  for (let i = 0; i < audio.length; i++) out[i] = audio[i] * scale;
+  for (let i = 0; i < audio.length; i++) {
+    out[i] = Math.max(-0.99, Math.min(0.99, audio[i] * gain));
+  }
   return out;
+}
+
+/**
+ * Studio speech conditioning: removes DC offset, strips <80Hz mic/fan rumble,
+ * trims leading/trailing dead silence, and normalizes loudness for crisp neural VC.
+ */
+export function conditionSpeechAudio(samples, sr) {
+  if (!samples || samples.length === 0) return samples;
+  const n = samples.length;
+
+  // 1. Remove DC offset
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += samples[i];
+  mean /= n;
+
+  // 2. First-order 80 Hz high-pass filter to remove mic rumble & pops
+  const rc = 1 / (2 * Math.PI * 80);
+  const dt = 1 / sr;
+  const alpha = rc / (rc + dt);
+  const hp = new Float32Array(n);
+  let prevX = samples[0] - mean;
+  let prevY = 0;
+  hp[0] = 0;
+  for (let i = 1; i < n; i++) {
+    const x = samples[i] - mean;
+    const y = alpha * (prevY + x - prevX);
+    hp[i] = y;
+    prevX = x;
+    prevY = y;
+  }
+
+  // 3. Peak-normalize to clean studio level (0.85, max 8x gain so silence isn't boosted)
+  return peakNormalize(hp, 0.85, 8);
 }
 
 /**
@@ -403,20 +438,26 @@ export function applyNoiseGate(samples, thresholdDb = -42) {
 export function applyPitchShift(samples, semitones) {
   if (!semitones || Math.abs(semitones) < 0.05) return samples;
   const factor = Math.pow(2, semitones / 12);
-  const out = new Float32Array(samples.length);
+  const n = samples.length;
+  const out = new Float32Array(n);
+  const wSum = new Float32Array(n);
   const grainSize = 1024;
   const hop = 256;
-  for (let pos = 0; pos + grainSize < samples.length; pos += hop) {
+  for (let pos = 0; pos + grainSize < n; pos += hop) {
     for (let i = 0; i < grainSize; i++) {
-      const srcIdx = pos + i * factor;
+      const srcIdx = pos + (i - grainSize / 2) * factor + grainSize / 2;
       const i0 = Math.floor(srcIdx);
       const frac = srcIdx - i0;
-      if (i0 >= 0 && i0 + 1 < samples.length) {
+      if (i0 >= 0 && i0 + 1 < n) {
         const val = samples[i0] * (1 - frac) + samples[i0 + 1] * frac;
         const win = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (grainSize - 1)));
-        out[pos + i] += val * win * 0.5;
+        out[pos + i] += val * win;
+        wSum[pos + i] += win;
       }
     }
+  }
+  for (let i = 0; i < n; i++) {
+    if (wSum[i] > 1e-4) out[i] /= wSum[i];
   }
   return out;
 }

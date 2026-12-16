@@ -9,6 +9,7 @@ import {
   applyPitchShift,
   computeFacodecProsodyMel,
   computeLinearSpec,
+  conditionSpeechAudio,
   extractLogF0,
   knnMatchFeatures,
   peakNormalize,
@@ -378,8 +379,9 @@ async function runTriAAN(src16k, ref16k, refKey) {
 self.onmessage = async (event) => {
   const { id, modelId, srcSamples, refSamples, refKey, strength, pitchShift, noiseGate } = event.data;
   try {
-    let working = new Float32Array(srcSamples);
-    const ref = new Float32Array(refSamples);
+    const sr = modelId === 'openvoice' ? OV2_SR : SR_16K;
+    let working = conditionSpeechAudio(new Float32Array(srcSamples), sr);
+    const ref = conditionSpeechAudio(new Float32Array(refSamples), sr);
 
     if (noiseGate) {
       postStatus('Stripping background noise...');
@@ -401,9 +403,10 @@ self.onmessage = async (event) => {
       result = await runKnnVc(working, ref, refKey, strength);
     }
 
+    const cleanOut = peakNormalize(result.samples, 0.9, 6);
     self.postMessage(
-      { type: 'done', id, samples: result.samples.buffer, sampleRate: result.sampleRate },
-      [result.samples.buffer],
+      { type: 'done', id, samples: cleanOut.buffer, sampleRate: result.sampleRate },
+      [cleanOut.buffer],
     );
   } catch (err) {
     self.postMessage({ type: 'error', id, message: err?.message || String(err) });

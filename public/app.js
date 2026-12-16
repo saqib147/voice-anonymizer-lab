@@ -6,7 +6,7 @@ import {
 } from './audio-dsp.js';
 import { MODEL_CATALOG } from './engines.js';
 
-let selectedModelId = 'knnvc';
+let selectedModelId = 'facodec';
 let sourceRawBuffer = null;
 let customRefRawBuffer = null;
 const presetRefBufferCache = new Map();
@@ -157,7 +157,14 @@ $('recordBtn').addEventListener('click', async () => {
     return;
   }
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
     recordedChunks = [];
     mediaRecorder = new MediaRecorder(stream);
     mediaRecorder.ondataavailable = (e) => {
