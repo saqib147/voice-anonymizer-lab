@@ -135,6 +135,44 @@ function renderComparisonTable() {
   ).join('');
 }
 
+const KOKORO_VOICES_BY_LANG = {
+  'en-US': [
+    { id: 'af_heart', label: 'Heart — Warm & Expressive Female (US)' },
+    { id: 'af_bella', label: 'Bella — Natural & Clear Female (US)' },
+    { id: 'af_nova', label: 'Nova — Bright Female (US)' },
+    { id: 'af_sarah', label: 'Sarah — Soft & Calm Female (US)' },
+    { id: 'am_adam', label: 'Adam — Deep & Confident Male (US)' },
+    { id: 'am_michael', label: 'Michael — Warm & Natural Male (US)' },
+    { id: 'am_onyx', label: 'Onyx — Rich Low Male (US)' },
+    { id: 'bf_emma', label: 'Emma — Natural Female (UK)' },
+    { id: 'bm_george', label: 'George — Deep Male (UK)' },
+  ],
+  'ur-PK': [
+    { id: 'hf_alpha', label: 'Alpha — Natural Female (Urdu / Hindi)' },
+    { id: 'hf_beta', label: 'Beta — Soft Female (Urdu / Hindi)' },
+    { id: 'hm_omega', label: 'Omega — Deep Male (Urdu / Hindi)' },
+    { id: 'hm_psi', label: 'Psi — Warm Male (Urdu / Hindi)' },
+  ],
+  'es-ES': [
+    { id: 'ef_dora', label: 'Dora — Natural Female (Spanish)' },
+    { id: 'em_alex', label: 'Alex — Natural Male (Spanish)' },
+  ],
+  'fr-FR': [
+    { id: 'ff_siwis', label: 'Siwis — Natural Female (French)' },
+  ],
+  'ar-SA': [
+    { id: 'mms_ara', label: 'MMS Arabic Synthetic Voice' },
+  ],
+};
+
+function populateKokoroVoices() {
+  const lang = $('sttLang').value || 'en-US';
+  const list = KOKORO_VOICES_BY_LANG[lang] || KOKORO_VOICES_BY_LANG['en-US'];
+  $('sttVoiceSelect').innerHTML = list
+    .map((v, i) => `<option value="${v.id}" ${i === 0 ? 'selected' : ''}>${v.label}</option>`)
+    .join('');
+}
+
 function renderProsodyGrid(prosody) {
   const pauseDesc =
     prosody.pauses.length > 0
@@ -167,6 +205,20 @@ function renderProsodyGrid(prosody) {
       <div class="prosody-s">${pauseDesc}</div>
     </div>
   `;
+  const sentences = Array.isArray(prosody.sentences) ? prosody.sentences : [];
+  $('sentenceProsodyList').innerHTML = sentences
+    .map(
+      (s, idx) => `
+        <div class="prosody-pill" style="padding:8px 12px;">
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px;">
+            <strong style="color:#6ee7b7;">Sentence ${idx + 1} • ${s.emotion}</strong>
+            <span class="mono" style="font-size:11px;">speed ${s.kokoroSpeed}x • ${s.toneLabel} • ${s.volumeDb} dB</span>
+          </div>
+          <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">"${s.text}"</div>
+        </div>
+      `,
+    )
+    .join('');
   $('sttProsodySummary').classList.remove('hidden');
 }
 
@@ -307,6 +359,8 @@ $('sttPitchRange').addEventListener('input', () => {
   $('sttPitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
 });
 
+$('sttLang').addEventListener('change', populateKokoroVoices);
+
 // --- Unified One-Click Convert (all models run in Web Worker -> WAV output) ---
 $('convertBtn').addEventListener('click', async () => {
   if (!sourceRawBuffer) return;
@@ -317,22 +371,22 @@ $('convertBtn').addEventListener('click', async () => {
   try {
     const targetSr = model.sampleRate;
     setStatus(`Preparing ${targetSr / 1000} kHz audio...`, true);
-    const srcSamples = await decodeAndResample(sourceRawBuffer, targetSr);
-
-    let result;
     if (model.id === 'stt_tts') {
+      const src16k = await decodeAndResample(sourceRawBuffer, SR_16K);
       result = await runWorkerConversion(
         {
           modelId: 'stt_tts',
-          srcSamples: srcSamples.buffer,
+          srcSamples: src16k.buffer,
           sttLang: $('sttLang').value,
+          sttVoice: $('sttVoiceSelect').value,
           matchProsody: $('matchProsodyToggle').checked,
           pitchShift: Number($('sttPitchRange').value),
         },
-        [srcSamples.buffer],
+        [src16k.buffer],
       );
       if (result.prosody) renderProsodyGrid(result.prosody);
     } else {
+      const srcSamples = await decodeAndResample(sourceRawBuffer, targetSr);
       $('sttProsodySummary').classList.add('hidden');
       const refChoice = $('targetVoice').value;
       const refBuf = await getReferenceBuffer(refChoice);
@@ -375,6 +429,7 @@ $('convertBtn').addEventListener('click', async () => {
 });
 
 // Initialize UI
+populateKokoroVoices();
 renderModelSelector();
 renderSelectedModelDetail();
 renderComparisonTable();

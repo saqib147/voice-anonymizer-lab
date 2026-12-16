@@ -163,23 +163,28 @@
               <select id="sttLang">
                 <option value="en-US">English</option>
                 <option value="ur-PK">Urdu / Hindi</option>
-                <option value="ar-SA">Arabic</option>
                 <option value="es-ES">Spanish</option>
                 <option value="fr-FR">French</option>
+                <option value="ar-SA">Arabic</option>
               </select>
             </div>
             <div>
-              <div class="slider-label" style="margin-top:4px;">
-                <span>Extra Pitch Shift</span>
-                <span id="sttPitchVal" class="mono">0 st</span>
-              </div>
-              <input id="sttPitchRange" type="range" min="-6" max="6" step="1" value="0" />
+              <label class="muted" style="display:block;margin-top:0;">Human-Like Synthetic Voice (Kokoro-82M)</label>
+              <select id="sttVoiceSelect"></select>
             </div>
+          </div>
+
+          <div style="margin-top:14px;">
+            <div class="slider-label">
+              <span>Extra Pitch Shift</span>
+              <span id="sttPitchVal" class="mono">0 st</span>
+            </div>
+            <input id="sttPitchRange" type="range" min="-6" max="6" step="1" value="0" />
           </div>
 
           <label class="check-row">
             <input id="matchProsodyToggle" type="checkbox" checked />
-            Automatically match tone, volume, emotion, speaking rate &amp; pauses behind the scenes
+            Automatically match per-sentence context emotion, tone, volume, speaking rate &amp; pauses
           </label>
         </div>
       </section>
@@ -209,8 +214,9 @@
 
         <!-- Compact Detected Delivery Summary (shown after STT/TTS conversion) -->
         <div id="sttProsodySummary" class="divider hidden">
-          <span class="card-title" style="display:block;margin-bottom:8px;">Detected Delivery &amp; Prosody (Applied Automatically)</span>
+          <span class="card-title" style="display:block;margin-bottom:8px;">Detected Delivery &amp; Per-Sentence Prosody (Applied Automatically)</span>
           <div id="prosodyGrid" class="prosody-grid"></div>
+          <div id="sentenceProsodyList" style="margin-top:12px;display:flex;flex-direction:column;gap:6px;"></div>
         </div>
       </section>
 

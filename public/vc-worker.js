@@ -5,6 +5,7 @@ import {
   OV2_SR,
   SPEC_CHANNELS,
   SR_16K,
+  analyzeSentenceDelivery,
   analyzeSpeechProsody,
   applyNoiseGate,
   applyPitchShift,
@@ -46,16 +47,27 @@ const refFeatureCache = new Map();
 let triaanMelStats = null;
 let transformersModule = null;
 let whisperPipeline = null;
+let kokoroInstance = null;
 const ttsPipelineCache = new Map();
 
 const STT_TTS_LANG_MAP = {
-  'en-US': { whisperLang: 'english', ttsModel: 'Xenova/mms-tts-eng' },
-  'ur-PK': { whisperLang: 'hindi', ttsModel: 'Xenova/mms-tts-hin' },
-  'hi-IN': { whisperLang: 'hindi', ttsModel: 'Xenova/mms-tts-hin' },
-  'ar-SA': { whisperLang: 'arabic', ttsModel: 'Xenova/mms-tts-ara' },
-  'es-ES': { whisperLang: 'spanish', ttsModel: 'Xenova/mms-tts-spa' },
-  'fr-FR': { whisperLang: 'french', ttsModel: 'Xenova/mms-tts-fra' },
+  'en-US': { whisperLang: 'english', useKokoro: true, defaultVoice: 'af_heart' },
+  'ur-PK': { whisperLang: 'hindi', useKokoro: true, defaultVoice: 'hf_alpha' },
+  'hi-IN': { whisperLang: 'hindi', useKokoro: true, defaultVoice: 'hf_alpha' },
+  'es-ES': { whisperLang: 'spanish', useKokoro: true, defaultVoice: 'ef_dora' },
+  'fr-FR': { whisperLang: 'french', useKokoro: true, defaultVoice: 'ff_siwis' },
+  'ar-SA': { whisperLang: 'arabic', useKokoro: false, ttsModel: 'Xenova/mms-tts-ara' },
 };
+
+async function detectDevice() {
+  try {
+    if (self.navigator?.gpu) {
+      const adapter = await self.navigator.gpu.requestAdapter();
+      if (adapter) return 'webgpu';
+    }
+  } catch {}
+  return 'wasm';
+}
 
 async function getTransformers() {
   if (transformersModule) return transformersModule;
@@ -64,91 +76,152 @@ async function getTransformers() {
   return transformersModule;
 }
 
-async function runSttTtsPipeline(src16k, langCode, matchProsody, extraPitchShift) {
+async function getKokoro() {
+  if (kokoroInstance) return kokoroInstance;
+  const device = await detectDevice();
+  postStatus(`Loading Kokoro-82M human-like TTS (${device.toUpperCase()}, cached once)...`);
+  const { KokoroTTS } = await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm');
+  try {
+    kokoroInstance = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+      dtype: device === 'webgpu' ? 'fp32' : 'q8',
+      device,
+    });
+  } catch {
+    kokoroInstance = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+      dtype: 'q8',
+      device: 'wasm',
+    });
+  }
+  return kokoroInstance;
+}
+
+async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraPitchShift) {
   const cfg = STT_TTS_LANG_MAP[langCode] || STT_TTS_LANG_MAP['en-US'];
   const { pipeline } = await getTransformers();
 
   if (!whisperPipeline) {
-    postStatus('Loading Whisper Tiny STT (cached after first load)...');
+    postStatus('Loading Whisper Tiny STT (cached once)...');
     whisperPipeline = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
       dtype: 'q8',
       device: 'wasm',
     });
   }
 
-  postStatus('Transcribing speech behind the scenes...');
+  postStatus('Transcribing speech with timing behind the scenes...');
   const sttOut = await whisperPipeline(src16k, {
     language: cfg.whisperLang,
     task: 'transcribe',
     chunk_length_s: 30,
+    return_timestamps: true,
   });
   const transcript = (sttOut?.text || '').trim();
   if (!transcript) {
     throw new Error('No speech detected in the recording. Please speak clearly and try again.');
   }
 
-  postStatus('Analyzing tone, volume, emotion, rate & pauses...');
-  const prosody = analyzeSpeechProsody(src16k, SR_16K, transcript);
+  postStatus('Analyzing per-sentence emotion, tone, volume, rate & pauses...');
+  const overallProsody = analyzeSpeechProsody(src16k, SR_16K, transcript);
 
-  let ttsPipe = ttsPipelineCache.get(cfg.ttsModel);
-  if (!ttsPipe) {
-    postStatus(`Loading synthetic TTS voice (${cfg.ttsModel.split('/')[1]})...`);
-    ttsPipe = await pipeline('text-to-speech', cfg.ttsModel, {
-      dtype: 'q8',
-      device: 'wasm',
-    });
-    ttsPipelineCache.set(cfg.ttsModel, ttsPipe);
-  }
-
-  // Split into natural segments around punctuation / detected pauses
-  let chunks = transcript
-    .split(/(?<=[.!?।،۔,;:])\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (chunks.length === 1 && matchProsody && prosody.pauses.length > 0) {
-    const words = transcript.split(/\s+/);
-    const parts = Math.min(prosody.pauses.length + 1, Math.max(1, Math.floor(words.length / 3)));
-    if (parts > 1) {
-      chunks = [];
-      const per = Math.ceil(words.length / parts);
-      for (let i = 0; i < words.length; i += per) {
-        chunks.push(words.slice(i, i + per).join(' '));
+  // Build sentence/phrase segments with exact timestamps from Whisper chunks or punctuation
+  let segments = [];
+  const rawChunks = Array.isArray(sttOut?.chunks) ? sttOut.chunks : [];
+  if (rawChunks.length > 0) {
+    for (const c of rawChunks) {
+      const txt = (c.text || '').trim();
+      if (!txt) continue;
+      const [s, e] = Array.isArray(c.timestamp) ? c.timestamp : [0, src16k.length / SR_16K];
+      // Further split multi-sentence Whisper chunks proportionally by length
+      const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
+      const dur = Math.max(0.2, (e || src16k.length / SR_16K) - (s || 0));
+      let cursor = s || 0;
+      const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
+      for (const sub of subSentences) {
+        const subDur = (sub.length / totalChars) * dur;
+        segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
+        cursor += subDur;
       }
     }
   }
+  if (segments.length === 0) {
+    const subSentences = transcript.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
+    const totalDur = src16k.length / SR_16K;
+    const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
+    let cursor = 0;
+    for (const sub of subSentences) {
+      const subDur = (sub.length / totalChars) * totalDur;
+      segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
+      cursor += subDur;
+    }
+  }
 
-  postStatus('Synthesizing brand-new voice matching your delivery...');
+  // Extract per-sentence prosody & context emotion
+  const sentenceProfiles = segments.map((seg) =>
+    analyzeSentenceDelivery(src16k, SR_16K, seg.text, seg.startSec, seg.endSec),
+  );
+
   const renderedParts = [];
-  let outSr = SR_16K;
+  let outSr = cfg.useKokoro ? 24000 : SR_16K;
   let totalLen = 0;
 
-  // Pitch delta in semitones from extracted tone + optional user pitch slider
-  const autoSemitones = matchProsody
-    ? Math.max(-3, Math.min(3, Math.round((prosody.ttsPitch - 1.0) * 10)))
-    : 0;
-  const totalSemitones = autoSemitones + (extraPitchShift || 0);
+  if (cfg.useKokoro) {
+    const kokoro = await getKokoro();
+    const chosenVoice = voiceId || cfg.defaultVoice || 'af_heart';
+    for (let i = 0; i < sentenceProfiles.length; i++) {
+      const sp = sentenceProfiles[i];
+      postStatus(`Synthesizing sentence ${i + 1}/${sentenceProfiles.length} (${sp.emotion})...`);
+      const speed = matchProsody ? sp.kokoroSpeed : 1.0;
+      const generated = await kokoro.generate(sp.text, {
+        voice: chosenVoice,
+        speed,
+      });
+      outSr = generated.sampling_rate || 24000;
+      let seg = new Float32Array(generated.audio);
 
-  for (let i = 0; i < chunks.length; i++) {
-    const out = await ttsPipe(chunks[i]);
-    outSr = out.sampling_rate || SR_16K;
-    let seg = new Float32Array(out.audio);
+      const totalPitch = (matchProsody ? sp.pitchSemitones : 0) + (extraPitchShift || 0);
+      if (totalPitch !== 0) {
+        seg = applyPitchShift(seg, totalPitch);
+      }
+      if (matchProsody && sp.ttsVolume < 0.99) {
+        for (let j = 0; j < seg.length; j++) seg[j] *= sp.ttsVolume;
+      }
 
-    if (totalSemitones !== 0) {
-      seg = applyPitchShift(seg, totalSemitones);
+      renderedParts.push(seg);
+      totalLen += seg.length;
+
+      if (i < sentenceProfiles.length - 1) {
+        const nextStart = sentenceProfiles[i + 1].startSec;
+        const gapMs = Math.max(140, Math.min(1100, Math.round((nextStart - sp.endSec) * 1000)));
+        const pauseMs = matchProsody ? gapMs : 200;
+        const silSamples = Math.floor((pauseMs / 1000) * outSr);
+        renderedParts.push(new Float32Array(silSamples));
+        totalLen += silSamples;
+      }
     }
-    if (matchProsody && prosody.ttsVolume < 0.99) {
-      for (let j = 0; j < seg.length; j++) seg[j] *= prosody.ttsVolume;
+  } else {
+    let ttsPipe = ttsPipelineCache.get(cfg.ttsModel);
+    if (!ttsPipe) {
+      postStatus(`Loading TTS voice (${cfg.ttsModel.split('/')[1]})...`);
+      ttsPipe = await pipeline('text-to-speech', cfg.ttsModel, { dtype: 'q8', device: 'wasm' });
+      ttsPipelineCache.set(cfg.ttsModel, ttsPipe);
     }
-
-    renderedParts.push(seg);
-    totalLen += seg.length;
-
-    if (i < chunks.length - 1) {
-      const pauseMs = matchProsody ? Math.min(1000, prosody.pauses[i]?.durationMs ?? 240) : 180;
-      const silSamples = Math.floor((pauseMs / 1000) * outSr);
-      renderedParts.push(new Float32Array(silSamples));
-      totalLen += silSamples;
+    for (let i = 0; i < sentenceProfiles.length; i++) {
+      const sp = sentenceProfiles[i];
+      postStatus(`Synthesizing sentence ${i + 1}/${sentenceProfiles.length}...`);
+      const out = await ttsPipe(sp.text);
+      outSr = out.sampling_rate || SR_16K;
+      let seg = new Float32Array(out.audio);
+      const totalPitch = (matchProsody ? sp.pitchSemitones : 0) + (extraPitchShift || 0);
+      if (totalPitch !== 0) seg = applyPitchShift(seg, totalPitch);
+      if (matchProsody && sp.ttsVolume < 0.99) {
+        for (let j = 0; j < seg.length; j++) seg[j] *= sp.ttsVolume;
+      }
+      renderedParts.push(seg);
+      totalLen += seg.length;
+      if (i < sentenceProfiles.length - 1) {
+        const silSamples = Math.floor(0.24 * outSr);
+        renderedParts.push(new Float32Array(silSamples));
+        totalLen += silSamples;
+      }
     }
   }
 
@@ -159,7 +232,12 @@ async function runSttTtsPipeline(src16k, langCode, matchProsody, extraPitchShift
     offset += part.length;
   }
 
-  return { samples: combined, sampleRate: outSr, prosody, transcript };
+  return {
+    samples: combined,
+    sampleRate: outSr,
+    prosody: { ...overallProsody, sentences: sentenceProfiles },
+    transcript,
+  };
 }
 
 function postStatus(text) {
@@ -505,6 +583,7 @@ self.onmessage = async (event) => {
     pitchShift,
     noiseGate,
     sttLang,
+    sttVoice,
     matchProsody,
   } = event.data;
   try {
@@ -512,7 +591,13 @@ self.onmessage = async (event) => {
     let working = conditionSpeechAudio(new Float32Array(srcSamples), sr);
 
     if (modelId === 'stt_tts') {
-      const result = await runSttTtsPipeline(working, sttLang || 'en-US', Boolean(matchProsody), pitchShift);
+      const result = await runSttTtsPipeline(
+        working,
+        sttLang || 'en-US',
+        sttVoice || '',
+        Boolean(matchProsody),
+        pitchShift,
+      );
       const cleanOut = peakNormalize(result.samples, 0.9, 6);
       self.postMessage(
         {

@@ -12,16 +12,16 @@ import {
 export const MODEL_CATALOG = [
   {
     id: 'stt_tts',
-    name: 'STT / TTS (Whisper + MMS)',
-    badge: '100% Forensic-Proof & Clear Words',
-    sizeMb: '~75 MB (INT8)',
-    sampleRate: SR_16K,
-    license: 'MIT / CC-BY-NC (Meta MMS)',
-    multilingual: 'English, Urdu/Hindi, Arabic, Spanish, French',
-    speed: 'Fast (after first cache)',
+    name: 'STT / TTS (Whisper + Kokoro-82M)',
+    badge: 'Human-Like • 100% Forensic-Proof',
+    sizeMb: '~120 MB (INT8)',
+    sampleRate: 24000,
+    license: 'MIT / Apache-2.0 (100% Free)',
+    multilingual: 'English, Urdu/Hindi, Spanish, French, Arabic',
+    speed: 'Fast (WebGPU / WASM)',
     whyBetter:
-      'Runs Whisper Tiny STT + prosody extraction (tone, volume, emotion, rate, pauses) + MMS-TTS completely behind the scenes and outputs a clean downloadable WAV. Discards 100% of your original voice waves for maximum forensic anonymity and crystal-clear speech.',
-    tradeoff: 'Sounds slightly more synthetic than neural voice conversion, and first run downloads Whisper + the selected language TTS voice once.',
+      'Uses Whisper Tiny + per-sentence context-emotion & prosody extraction (tone, volume, rate, pauses) + Kokoro-82M (24 kHz human-like neural TTS with selectable male/female voices). Runs 100% locally behind the scenes and outputs a clean downloadable WAV with zero original voice waves.',
+    tradeoff: 'First run downloads Whisper + Kokoro-82M once (cached locally after); fine word-level syllable stretching is approximated at the sentence/clause level.',
   },
   {
     id: 'knnvc',

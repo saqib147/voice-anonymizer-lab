@@ -652,3 +652,58 @@ export function analyzeSpeechProsody(samples16k, sr = SR_16K, transcript = '') {
     pauses,
   };
 }
+
+/**
+ * Infers emotion/delivery from BOTH text context (punctuation, sentiment/intent cues)
+ * and acoustic prosody (rate, pitch spread, energy) for a single sentence.
+ */
+export function analyzeSentenceDelivery(samples16k, sr, text, startSec, endSec) {
+  const sIdx = Math.max(0, Math.floor((startSec || 0) * sr));
+  const eIdx = Math.min(
+    samples16k.length,
+    endSec && endSec > startSec ? Math.floor(endSec * sr) : samples16k.length,
+  );
+  const slice = eIdx > sIdx + 320 ? samples16k.subarray(sIdx, eIdx) : samples16k;
+  const base = analyzeSpeechProsody(slice, sr, text);
+
+  const lower = (text || '').toLowerCase();
+  let emotion = base.emotion;
+  let speedMul = base.ttsRate;
+  let pitchSemitones = Math.max(-2, Math.min(2, Math.round((base.ttsPitch - 1.0) * 8)));
+  let shapedText = (text || '').trim();
+
+  const isQuestion = /\?/.test(shapedText) || /^(what|why|how|when|where|who|is|are|do|does|did|can|could|will|would|kya|kyun|kaise|kab|kahan)\b/i.test(lower);
+  const isExcitedText = /!|\b(awesome|amazing|great|love|wow|yay|congrats|fantastic|shabash|zabardast|kamaal)\b/i.test(lower);
+  const isUrgentText = /\b(urgent|hurry|now|immediately|stop|warning|danger|emergency|jaldi|foran)\b/i.test(lower);
+  const isSadCalmText = /\b(sorry|sad|unfortunately|miss|tired|quiet|calm|please|afsos|maaf|shukriya)\b/i.test(lower);
+
+  if (isQuestion) {
+    emotion = 'Inquisitive / Questioning';
+    if (!/[?؟]$/.test(shapedText)) shapedText += '?';
+  } else if (isUrgentText || (base.volumeDb > -14 && base.wpm > 155)) {
+    emotion = 'Urgent / Emphatic';
+    speedMul = Math.min(1.25, Math.max(1.08, speedMul));
+    if (!/[!.?]$/.test(shapedText)) shapedText += '!';
+  } else if (isExcitedText || (base.pitchSpreadHz > 48 && base.wpm > 140)) {
+    emotion = 'Excited / Enthusiastic';
+    speedMul = Math.min(1.22, Math.max(1.04, speedMul));
+    pitchSemitones = Math.min(2, pitchSemitones + 1);
+    if (!/[!.?]$/.test(shapedText)) shapedText += '!';
+  } else if (isSadCalmText || (base.volumeDb < -25 && base.wpm < 125)) {
+    emotion = 'Calm / Empathetic';
+    speedMul = Math.max(0.84, Math.min(0.95, speedMul));
+  }
+
+  // Clamp Kokoro speed to natural human range (0.82x - 1.28x)
+  const kokoroSpeed = Number(Math.max(0.82, Math.min(1.28, speedMul)).toFixed(2));
+
+  return {
+    ...base,
+    text: shapedText,
+    emotion,
+    kokoroSpeed,
+    pitchSemitones,
+    startSec: Number((startSec || 0).toFixed(2)),
+    endSec: Number((endSec || samples16k.length / sr).toFixed(2)),
+  };
+}
