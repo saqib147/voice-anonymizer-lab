@@ -137,31 +137,31 @@ function renderComparisonTable() {
 
 const KOKORO_VOICES_BY_LANG = {
   'en-US': [
-    { id: 'af_heart', label: 'Heart — Warm & Expressive Female (US)' },
-    { id: 'af_bella', label: 'Bella — Natural & Clear Female (US)' },
-    { id: 'af_nova', label: 'Nova — Bright Female (US)' },
-    { id: 'af_sarah', label: 'Sarah — Soft & Calm Female (US)' },
-    { id: 'am_adam', label: 'Adam — Deep & Confident Male (US)' },
-    { id: 'am_michael', label: 'Michael — Warm & Natural Male (US)' },
-    { id: 'am_onyx', label: 'Onyx — Rich Low Male (US)' },
-    { id: 'bf_emma', label: 'Emma — Natural Female (UK)' },
-    { id: 'bm_george', label: 'George — Deep Male (UK)' },
+    { id: 'af_heart', label: 'Heart (Female, US)' },
+    { id: 'af_bella', label: 'Bella (Female, US)' },
+    { id: 'af_nova', label: 'Nova (Female, US)' },
+    { id: 'af_sarah', label: 'Sarah (Female, US)' },
+    { id: 'am_adam', label: 'Adam (Male, US)' },
+    { id: 'am_michael', label: 'Michael (Male, US)' },
+    { id: 'am_onyx', label: 'Onyx (Male, US)' },
+    { id: 'bf_emma', label: 'Emma (Female, UK)' },
+    { id: 'bm_george', label: 'George (Male, UK)' },
   ],
   'ur-PK': [
-    { id: 'hf_alpha', label: 'Alpha — Natural Female (Urdu / Hindi)' },
-    { id: 'hf_beta', label: 'Beta — Soft Female (Urdu / Hindi)' },
-    { id: 'hm_omega', label: 'Omega — Deep Male (Urdu / Hindi)' },
-    { id: 'hm_psi', label: 'Psi — Warm Male (Urdu / Hindi)' },
+    { id: 'hf_alpha', label: 'Alpha (Female, Urdu / Hindi)' },
+    { id: 'hf_beta', label: 'Beta (Female, Urdu / Hindi)' },
+    { id: 'hm_omega', label: 'Omega (Male, Urdu / Hindi)' },
+    { id: 'hm_psi', label: 'Psi (Male, Urdu / Hindi)' },
   ],
   'es-ES': [
-    { id: 'ef_dora', label: 'Dora — Natural Female (Spanish)' },
-    { id: 'em_alex', label: 'Alex — Natural Male (Spanish)' },
+    { id: 'ef_dora', label: 'Dora (Female, Spanish)' },
+    { id: 'em_alex', label: 'Alex (Male, Spanish)' },
   ],
   'fr-FR': [
-    { id: 'ff_siwis', label: 'Siwis — Natural Female (French)' },
+    { id: 'ff_siwis', label: 'Siwis (Female, French)' },
   ],
   'ar-SA': [
-    { id: 'mms_ara', label: 'MMS Arabic Synthetic Voice' },
+    { id: 'mms_ara', label: 'Arabic Voice (MMS)' },
   ],
 };
 
@@ -371,6 +371,8 @@ $('convertBtn').addEventListener('click', async () => {
   try {
     const targetSr = model.sampleRate;
     setStatus(`Preparing ${targetSr / 1000} kHz audio...`, true);
+
+    let result;
     if (model.id === 'stt_tts') {
       const src16k = await decodeAndResample(sourceRawBuffer, SR_16K);
       result = await runWorkerConversion(
