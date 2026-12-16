@@ -1,0 +1,411 @@
+// Dedicated Web Worker: runs all ONNX inference + heavy DSP off the main UI thread
+// so the page never freezes during model loading or voice conversion.
+
+import {
+  OV2_SR,
+  SPEC_CHANNELS,
+  SR_16K,
+  applyNoiseGate,
+  applyPitchShift,
+  computeFacodecProsodyMel,
+  computeLinearSpec,
+  extractLogF0,
+  knnMatchFeatures,
+  peakNormalize,
+} from './audio-dsp.js';
+
+// Load onnxruntime-web as an ES module inside the worker
+import * as ort from '/ort/ort.min.mjs';
+
+ort.env.wasm.wasmPaths = '/ort/';
+ort.env.wasm.numThreads = Math.min(4, self.navigator?.hardwareConcurrency || 2);
+
+const HF_BASE = 'https://huggingface.co/OpenVoiceOS-Model-Exports';
+const HF_MODEL_URLS = {
+  'tone_ref_encoder_q8.onnx': `${HF_BASE}/openvoice-v2/resolve/main/tone_ref_encoder_q8.onnx`,
+  'tone_converter_q8.onnx': `${HF_BASE}/openvoice-v2/resolve/main/tone_converter_q8.onnx`,
+  'facodec_encoder_q8.onnx': `${HF_BASE}/facodec/resolve/main/facodec_encoder_q8.onnx`,
+  'facodec_timbre_q8.onnx': `${HF_BASE}/facodec/resolve/main/facodec_timbre_q8.onnx`,
+  'facodec_quantize_q8.onnx': `${HF_BASE}/facodec/resolve/main/facodec_quantize_q8.onnx`,
+  'facodec_decoder_q8.onnx': `${HF_BASE}/facodec/resolve/main/facodec_decoder_q8.onnx`,
+  'wavlm_layer6_q8.onnx': `${HF_BASE}/knn-vc/resolve/main/wavlm_layer6_q8.onnx`,
+  'hifigan_knnvc_q8.onnx': `${HF_BASE}/knn-vc/resolve/main/hifigan_knnvc_q8.onnx`,
+  'cpc_encoder_q8.onnx': `${HF_BASE}/triaan-vc/resolve/main/cpc_encoder_q8.onnx`,
+  'triaan_vc_q8.onnx': `${HF_BASE}/triaan-vc/resolve/main/triaan_vc_q8.onnx`,
+  'pwg_vocoder_q8.onnx': `${HF_BASE}/triaan-vc/resolve/main/pwg_vocoder_q8.onnx`,
+};
+
+const MODEL_CACHE_NAME = 'voice-anonymizer-models-v1';
+const isLocalHost =
+  self.location.hostname === '127.0.0.1' || self.location.hostname === 'localhost';
+
+const sessionCache = new Map();
+const refFeatureCache = new Map();
+let triaanMelStats = null;
+
+function postStatus(text) {
+  self.postMessage({ type: 'status', text });
+}
+
+async function fetchModelBytesWithCache(filename) {
+  const hfUrl = HF_MODEL_URLS[filename];
+  const targetUrl = isLocalHost ? `/models/${filename}` : hfUrl;
+
+  // Check browser Cache API first so models never re-download across refreshes
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(targetUrl);
+      if (cached && cached.ok) {
+        return new Uint8Array(await cached.arrayBuffer());
+      }
+    } catch {}
+  }
+
+  let resp;
+  try {
+    resp = await fetch(targetUrl);
+    if (!resp.ok && isLocalHost && hfUrl) {
+      resp = await fetch(hfUrl);
+    }
+  } catch {
+    if (isLocalHost && hfUrl) {
+      resp = await fetch(hfUrl);
+    } else {
+      throw new Error(`Failed to download ${filename}`);
+    }
+  }
+  if (!resp || !resp.ok) {
+    throw new Error(`Failed to fetch ${filename} (HTTP ${resp?.status || 'network'})`);
+  }
+
+  const total = Number(resp.headers.get('content-length') || 0);
+  let bytes;
+  if (resp.body && total > 0) {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+    let lastPct = -1;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      const pct = Math.min(100, Math.round((received / total) * 100));
+      if (pct !== lastPct && pct % 10 === 0) {
+        lastPct = pct;
+        postStatus(`Downloading ${filename} (${pct}%)...`);
+      }
+    }
+    bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      bytes.set(c, offset);
+      offset += c.length;
+    }
+  } else {
+    bytes = new Uint8Array(await resp.arrayBuffer());
+  }
+
+  // Persist in Cache API for instant loads next time
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      await cache.put(
+        targetUrl,
+        new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } }),
+      );
+    } catch {}
+  }
+
+  return bytes;
+}
+
+async function loadSession(filename) {
+  if (sessionCache.has(filename)) return sessionCache.get(filename);
+  const bytes = await fetchModelBytesWithCache(filename);
+  const opts = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
+  const sess = await ort.InferenceSession.create(bytes, opts);
+  sessionCache.set(filename, sess);
+  return sess;
+}
+
+// Cap reference audio to max 8s so kNN/CPC/FACodec stay fast without losing timbre quality
+function capReferenceLength(samples, sr, maxSeconds = 8) {
+  const maxLen = sr * maxSeconds;
+  return samples.length > maxLen ? samples.subarray(0, maxLen) : samples;
+}
+
+async function runOpenVoiceV2(src22k, ref22k, refKey, strength) {
+  postStatus('Loading OpenVoice v2 (cached after first load)...');
+  const [refEnc, conv] = await Promise.all([
+    loadSession('tone_ref_encoder_q8.onnx'),
+    loadSession('tone_converter_q8.onnx'),
+  ]);
+
+  postStatus('Extracting tone-color embeddings...');
+  const srcSpecObj = computeLinearSpec(src22k);
+  const srcOut = await refEnc.run({
+    spec: new ort.Tensor('float32', srcSpecObj.transposed, [1, srcSpecObj.frames, SPEC_CHANNELS]),
+  });
+  const srcTone = new Float32Array(srcOut[Object.keys(srcOut)[0]].data);
+
+  const cacheKey = `openvoice:${refKey}`;
+  let rawTgtTone = refKey !== 'custom' ? refFeatureCache.get(cacheKey) : null;
+  if (!rawTgtTone) {
+    const refSpecObj = computeLinearSpec(capReferenceLength(ref22k, OV2_SR, 8));
+    const refOut = await refEnc.run({
+      spec: new ort.Tensor('float32', refSpecObj.transposed, [1, refSpecObj.frames, SPEC_CHANNELS]),
+    });
+    rawTgtTone = new Float32Array(refOut[Object.keys(refOut)[0]].data);
+    if (refKey !== 'custom') refFeatureCache.set(cacheKey, rawTgtTone);
+  }
+
+  const blendedTgt = new Float32Array(rawTgtTone.length);
+  for (let i = 0; i < rawTgtTone.length; i++) {
+    blendedTgt[i] = srcTone[i] * (1 - strength) + rawTgtTone[i] * strength;
+  }
+
+  postStatus('Synthesizing with OpenVoice v2 (22.05 kHz)...');
+  const res = await conv.run({
+    spec: new ort.Tensor('float32', srcSpecObj.data, [1, SPEC_CHANNELS, srcSpecObj.frames]),
+    spec_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(srcSpecObj.frames)]), [1]),
+    src_g: new ort.Tensor('float32', srcTone, [1, 256, 1]),
+    tgt_g: new ort.Tensor('float32', blendedTgt, [1, 256, 1]),
+  });
+  return { samples: new Float32Array(res[Object.keys(res)[0]].data), sampleRate: OV2_SR };
+}
+
+async function runFacodec(src16k, ref16k, refKey, strength) {
+  postStatus('Loading FACodec (cached after first load)...');
+  const [encSess, timbreSess, quantSess, decSess] = await Promise.all([
+    loadSession('facodec_encoder_q8.onnx'),
+    loadSession('facodec_timbre_q8.onnx'),
+    loadSession('facodec_quantize_q8.onnx'),
+    loadSession('facodec_decoder_q8.onnx'),
+  ]);
+
+  postStatus('Encoding source speech...');
+  const srcEncOut = await encSess.run({
+    wav: new ort.Tensor('float32', src16k, [1, 1, src16k.length]),
+  });
+  const srcFeatsTensor = srcEncOut[Object.keys(srcEncOut)[0]];
+  const tEnc = srcFeatsTensor.dims[2];
+
+  postStatus('Extracting prosody & disentangled VQ tokens...');
+  const melObj = computeFacodecProsodyMel(src16k);
+  const alignedMel = new Float32Array(20 * tEnc);
+  const padVal = Math.log(1e-5);
+  for (let m = 0; m < 20; m++) {
+    const srcRow = m * melObj.frames;
+    const dstRow = m * tEnc;
+    for (let t = 0; t < tEnc; t++) {
+      alignedMel[dstRow + t] = t < melObj.frames ? melObj.data[srcRow + t] : padVal;
+    }
+  }
+
+  const quantOut = await quantSess.run({
+    enc_feats: srcFeatsTensor,
+    mel_20: new ort.Tensor('float32', alignedMel, [1, 20, tEnc]),
+  });
+  const vqIdsTensor = quantOut[Object.keys(quantOut)[0]];
+
+  postStatus('Swapping timbre embedding...');
+  const cacheKey = `facodec:${refKey}`;
+  let refSpkData = refKey !== 'custom' ? refFeatureCache.get(cacheKey) : null;
+  if (!refSpkData) {
+    const refCap = capReferenceLength(ref16k, SR_16K, 8);
+    const refEncOut = await encSess.run({
+      wav: new ort.Tensor('float32', refCap, [1, 1, refCap.length]),
+    });
+    const refFeatsTensor = refEncOut[Object.keys(refEncOut)[0]];
+    const refTimbreOut = await timbreSess.run({ enc_feats: refFeatsTensor });
+    refSpkData = new Float32Array(refTimbreOut[Object.keys(refTimbreOut)[0]].data);
+    if (refKey !== 'custom') refFeatureCache.set(cacheKey, refSpkData);
+  }
+
+  let spkData = refSpkData;
+  if (strength < 0.999) {
+    const srcTimbreOut = await timbreSess.run({ enc_feats: srcFeatsTensor });
+    const srcEmb = srcTimbreOut[Object.keys(srcTimbreOut)[0]].data;
+    spkData = new Float32Array(refSpkData.length);
+    for (let i = 0; i < refSpkData.length; i++) {
+      spkData[i] = srcEmb[i] * (1 - strength) + refSpkData[i] * strength;
+    }
+  }
+
+  postStatus('Decoding new waveform with FACodec (16 kHz)...');
+  const decOut = await decSess.run({
+    vq_ids: vqIdsTensor,
+    spk_embs: new ort.Tensor('float32', spkData, [1, spkData.length]),
+  });
+  return { samples: new Float32Array(decOut[Object.keys(decOut)[0]].data), sampleRate: SR_16K };
+}
+
+async function runKnnVc(src16k, ref16k, refKey, strength) {
+  postStatus('Loading kNN-VC (cached after first load)...');
+  const [wavlmSess, hifiganSess] = await Promise.all([
+    loadSession('wavlm_layer6_q8.onnx'),
+    loadSession('hifigan_knnvc_q8.onnx'),
+  ]);
+
+  postStatus('Extracting WavLM features from your voice...');
+  const srcOut = await wavlmSess.run({
+    input_values: new ort.Tensor('float32', src16k, [1, src16k.length]),
+  });
+  const srcTensor = srcOut[Object.keys(srcOut)[0]];
+  const tSrc = srcTensor.dims[1];
+  const dim = srcTensor.dims[2];
+
+  const cacheKey = `knnvc:${refKey}`;
+  let cachedRef = refKey !== 'custom' ? refFeatureCache.get(cacheKey) : null;
+  if (!cachedRef) {
+    postStatus('Extracting WavLM features from target voice (cached once)...');
+    const refCap = capReferenceLength(ref16k, SR_16K, 8);
+    const refOut = await wavlmSess.run({
+      input_values: new ort.Tensor('float32', refCap, [1, refCap.length]),
+    });
+    const refTensor = refOut[Object.keys(refOut)[0]];
+    cachedRef = { data: new Float32Array(refTensor.data), frames: refTensor.dims[1] };
+    if (refKey !== 'custom') refFeatureCache.set(cacheKey, cachedRef);
+  }
+
+  postStatus(`Matching ${tSrc} acoustic frames to target speaker...`);
+  const matched = knnMatchFeatures(srcTensor.data, tSrc, cachedRef.data, cachedRef.frames, dim, 4);
+
+  if (strength < 0.999) {
+    for (let t = 0; t < tSrc; t++) {
+      for (let d = 0; d < dim; d++) {
+        const sVal = srcTensor.data[t * dim + d];
+        const idx = d * tSrc + t;
+        matched[idx] = sVal * (1 - strength) + matched[idx] * strength;
+      }
+    }
+  }
+
+  postStatus('Synthesizing waveform with HiFi-GAN (16 kHz)...');
+  const vocOut = await hifiganSess.run({
+    features: new ort.Tensor('float32', matched, [1, dim, tSrc]),
+  });
+  return { samples: new Float32Array(vocOut[Object.keys(vocOut)[0]].data), sampleRate: SR_16K };
+}
+
+async function runTriAAN(src16k, ref16k, refKey) {
+  postStatus('Loading TriAAN-VC (cached after first load)...');
+  const [cpcSess, triaanSess, pwgSess] = await Promise.all([
+    loadSession('cpc_encoder_q8.onnx'),
+    loadSession('triaan_vc_q8.onnx'),
+    loadSession('pwg_vocoder_q8.onnx'),
+  ]);
+  if (!triaanMelStats) {
+    const resp = await fetch('/data/mel_stats.json');
+    triaanMelStats = await resp.json();
+  }
+
+  const srcNorm = peakNormalize(src16k);
+  postStatus('Extracting CPC acoustic features & pitch (log-F0)...');
+  const srcCpcOut = await cpcSess.run({
+    audio: new ort.Tensor('float32', srcNorm, [1, 1, srcNorm.length]),
+  });
+  const srcRaw = srcCpcOut[Object.keys(srcCpcOut)[0]];
+  const tS = srcRaw.dims[1];
+  const cDim = srcRaw.dims[2];
+
+  const srcCpcT = new Float32Array(cDim * tS);
+  for (let t = 0; t < tS; t++) {
+    for (let c = 0; c < cDim; c++) srcCpcT[c * tS + t] = srcRaw.data[t * cDim + c];
+  }
+
+  const cacheKey = `triaan:${refKey}`;
+  let cachedRef = refKey !== 'custom' ? refFeatureCache.get(cacheKey) : null;
+  if (!cachedRef) {
+    const refNorm = peakNormalize(capReferenceLength(ref16k, SR_16K, 8));
+    const refCpcOut = await cpcSess.run({
+      audio: new ort.Tensor('float32', refNorm, [1, 1, refNorm.length]),
+    });
+    const refRaw = refCpcOut[Object.keys(refCpcOut)[0]];
+    const tT = refRaw.dims[1];
+    const refCpcT = new Float32Array(cDim * tT);
+    for (let t = 0; t < tT; t++) {
+      for (let c = 0; c < cDim; c++) refCpcT[c * tT + t] = refRaw.data[t * cDim + c];
+    }
+    cachedRef = { data: refCpcT, frames: tT };
+    if (refKey !== 'custom') refFeatureCache.set(cacheKey, cachedRef);
+  }
+
+  const rawLf0 = extractLogF0(srcNorm, SR_16K, 160);
+  const alignedLf0 = new Float32Array(tS);
+  for (let i = 0; i < Math.min(tS, rawLf0.length); i++) alignedLf0[i] = rawLf0[i];
+
+  postStatus('Running TriAAN-VC attention conversion...');
+  const melOut = await triaanSess.run({
+    src_cpc: new ort.Tensor('float32', srcCpcT, [1, cDim, tS]),
+    src_lf0: new ort.Tensor('float32', alignedLf0, [1, tS]),
+    trg_cpc: new ort.Tensor('float32', cachedRef.data, [1, cDim, cachedRef.frames]),
+  });
+
+  const melTensor = melOut[Object.keys(melOut)[0]];
+  const nMels = melTensor.dims[1];
+  const tMel = melTensor.dims[2];
+  const denormMel = new Float32Array(nMels * tMel);
+  for (let m = 0; m < nMels; m++) {
+    const mean = triaanMelStats.mean[m];
+    const std = triaanMelStats.std[m] + 1e-8;
+    const row = m * tMel;
+    for (let t = 0; t < tMel; t++) {
+      denormMel[row + t] = melTensor.data[row + t] * std + mean;
+    }
+  }
+
+  postStatus('Vocoding with ParallelWaveGAN (16 kHz)...');
+  const tAudio = Math.max(160, (tMel - 4) * 160);
+  const noise = new Float32Array(tAudio);
+  for (let i = 0; i < tAudio; i += 2) {
+    const u1 = Math.max(1e-7, Math.random());
+    const u2 = Math.random();
+    const r = Math.sqrt(-2 * Math.log(u1));
+    noise[i] = r * Math.cos(2 * Math.PI * u2);
+    if (i + 1 < tAudio) noise[i + 1] = r * Math.sin(2 * Math.PI * u2);
+  }
+
+  const wavOut = await pwgSess.run({
+    noise: new ort.Tensor('float32', noise, [1, 1, tAudio]),
+    mel: new ort.Tensor('float32', denormMel, [1, nMels, tMel]),
+  });
+  return { samples: new Float32Array(wavOut[Object.keys(wavOut)[0]].data), sampleRate: SR_16K };
+}
+
+self.onmessage = async (event) => {
+  const { id, modelId, srcSamples, refSamples, refKey, strength, pitchShift, noiseGate } = event.data;
+  try {
+    let working = new Float32Array(srcSamples);
+    const ref = new Float32Array(refSamples);
+
+    if (noiseGate) {
+      postStatus('Stripping background noise...');
+      working = applyNoiseGate(working);
+    }
+    if (pitchShift && pitchShift !== 0) {
+      postStatus('Applying pitch shift...');
+      working = applyPitchShift(working, pitchShift);
+    }
+
+    let result;
+    if (modelId === 'openvoice') {
+      result = await runOpenVoiceV2(working, ref, refKey, strength);
+    } else if (modelId === 'facodec') {
+      result = await runFacodec(working, ref, refKey, strength);
+    } else if (modelId === 'triaan') {
+      result = await runTriAAN(working, ref, refKey);
+    } else {
+      result = await runKnnVc(working, ref, refKey, strength);
+    }
+
+    self.postMessage(
+      { type: 'done', id, samples: result.samples.buffer, sampleRate: result.sampleRate },
+      [result.samples.buffer],
+    );
+  } catch (err) {
+    self.postMessage({ type: 'error', id, message: err?.message || String(err) });
+  }
+};

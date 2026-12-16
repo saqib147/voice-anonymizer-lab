@@ -9,6 +9,7 @@ fs.mkdirSync(dstDir, { recursive: true });
 for (const file of fs.readdirSync(srcDir)) {
   if (
     file === 'ort.min.js' ||
+    file === 'ort.min.mjs' ||
     file.endsWith('.wasm') ||
     (file.startsWith('ort-wasm') && (file.endsWith('.mjs') || file.endsWith('.js')))
   ) {

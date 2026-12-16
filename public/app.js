@@ -1,22 +1,10 @@
 import {
   OV2_SR,
   SR_16K,
-  applyNoiseGate,
-  applyPitchShift,
   decodeAndResample,
   encodeCleanWav,
 } from './audio-dsp.js';
-import {
-  MODEL_CATALOG,
-  runFacodec,
-  runKnnVc,
-  runOpenVoiceV2,
-  runTriAAN,
-} from './engines.js';
-
-const ort = window.ort;
-ort.env.wasm.wasmPaths = '/ort/';
-ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
+import { MODEL_CATALOG } from './engines.js';
 
 let selectedModelId = 'knnvc';
 let sourceRawBuffer = null;
@@ -28,11 +16,56 @@ let recordedChunks = [];
 let recordTimer = null;
 let recordStartMs = 0;
 
+let worker = null;
+let jobCounter = 0;
+let activeJobResolve = null;
+let activeJobReject = null;
+
 const $ = (id) => document.getElementById(id);
 
 function setStatus(text, isBusy = false) {
   $('statusText').textContent = text;
   $('statusSpinner').classList.toggle('hidden', !isBusy);
+}
+
+function getWorker() {
+  if (worker) return worker;
+  worker = new Worker('./vc-worker.js', { type: 'module' });
+  worker.onmessage = (event) => {
+    const msg = event.data;
+    if (msg.type === 'status') {
+      setStatus(msg.text, true);
+    } else if (msg.type === 'done' && activeJobResolve) {
+      const resolve = activeJobResolve;
+      activeJobResolve = null;
+      activeJobReject = null;
+      resolve({ samples: new Float32Array(msg.samples), sampleRate: msg.sampleRate });
+    } else if (msg.type === 'error' && activeJobReject) {
+      const reject = activeJobReject;
+      activeJobResolve = null;
+      activeJobReject = null;
+      reject(new Error(msg.message || 'Worker error'));
+    }
+  };
+  worker.onerror = (err) => {
+    if (activeJobReject) {
+      const reject = activeJobReject;
+      activeJobResolve = null;
+      activeJobReject = null;
+      reject(new Error(err?.message || 'Worker crashed'));
+    }
+  };
+  return worker;
+}
+
+function runWorkerConversion(payload) {
+  const w = getWorker();
+  const id = ++jobCounter;
+  return new Promise((resolve, reject) => {
+    activeJobResolve = resolve;
+    activeJobReject = reject;
+    w.postMessage({ id, ...payload }, [payload.srcSamples, payload.refSamples]);
+  });
 }
 
 function getSelectedModel() {
@@ -213,44 +246,30 @@ $('pitchRange').addEventListener('input', () => {
   $('pitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
 });
 
-// --- Convert ---
+// --- Convert (in Web Worker — never blocks UI!) ---
 $('convertBtn').addEventListener('click', async () => {
   if (!sourceRawBuffer) return;
   $('convertBtn').disabled = true;
   const model = getSelectedModel();
+  const refChoice = $('targetVoice').value;
   const t0 = performance.now();
 
   try {
     const targetSr = model.sampleRate;
-    setStatus(`Preparing ${targetSr / 1000} kHz audio for ${model.name}...`, true);
-    let srcSamples = await decodeAndResample(sourceRawBuffer, targetSr);
-    const refBuf = await getReferenceBuffer($('targetVoice').value);
+    setStatus(`Resampling audio to ${targetSr / 1000} kHz...`, true);
+    const srcSamples = await decodeAndResample(sourceRawBuffer, targetSr);
+    const refBuf = await getReferenceBuffer(refChoice);
     const refSamples = await decodeAndResample(refBuf, targetSr);
 
-    if ($('noiseGateToggle').checked) {
-      setStatus('Stripping background noise...', true);
-      srcSamples = applyNoiseGate(srcSamples);
-    }
-
-    const pitchShift = Number($('pitchRange').value);
-    if (pitchShift !== 0) {
-      setStatus('Applying pitch shift...', true);
-      srcSamples = applyPitchShift(srcSamples, pitchShift);
-    }
-
-    const strength = Number($('strengthRange').value) / 100;
-    const onStatus = (msg) => setStatus(msg, true);
-
-    let result;
-    if (model.id === 'openvoice') {
-      result = await runOpenVoiceV2(ort, srcSamples, refSamples, strength, onStatus);
-    } else if (model.id === 'facodec') {
-      result = await runFacodec(ort, srcSamples, refSamples, strength, onStatus);
-    } else if (model.id === 'triaan') {
-      result = await runTriAAN(ort, srcSamples, refSamples, strength, onStatus);
-    } else {
-      result = await runKnnVc(ort, srcSamples, refSamples, strength, onStatus);
-    }
+    const result = await runWorkerConversion({
+      modelId: model.id,
+      srcSamples: srcSamples.buffer,
+      refSamples: refSamples.buffer,
+      refKey: refChoice,
+      strength: Number($('strengthRange').value) / 100,
+      pitchShift: Number($('pitchRange').value),
+      noiseGate: $('noiseGateToggle').checked,
+    });
 
     const wavBlob = encodeCleanWav(result.samples, result.sampleRate);
     const url = URL.createObjectURL(wavBlob);
@@ -266,7 +285,7 @@ $('convertBtn').addEventListener('click', async () => {
     dl.classList.remove('pointer-events-none', 'opacity-40');
 
     const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-    setStatus(`Done with ${model.name} in ${elapsed}s — 100% local in browser.`, false);
+    setStatus(`Done with ${model.name} in ${elapsed}s — 100% local in Web Worker.`, false);
   } catch (err) {
     console.error(err);
     setStatus(`Conversion failed: ${err.message}`, false);
