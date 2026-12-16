@@ -665,7 +665,7 @@ export function splitSpeechByPauses(samples16k, sr = SR_16K, minPauseMs = 750, p
   const frameSize = Math.floor(sr * 0.02); // 20ms frames
   const numFrames = Math.floor(n / frameSize);
   if (numFrames < 5) {
-    return [{ startSec: 0, endSec: totalSec, samples: samples16k }];
+    return [{ startSec: 0, endSec: totalSec, speechStartSec: 0, speechEndSec: totalSec, samples: samples16k }];
   }
 
   const rms = new Float32Array(numFrames);
@@ -719,25 +719,33 @@ export function splitSpeechByPauses(samples16k, sr = SR_16K, minPauseMs = 750, p
   }
 
   if (rawRegions.length === 0) {
-    return [{ startSec: 0, endSec: totalSec, samples: samples16k }];
+    return [{ startSec: 0, endSec: totalSec, speechStartSec: 0, speechEndSec: totalSec, samples: samples16k }];
   }
 
   const padSamples = Math.floor((padMs / 1000) * sr);
   const islands = [];
   for (const r of rawRegions) {
+    const rawStartSec = (r.startFrame * frameSize) / sr;
+    const rawEndSec = (r.endFrame * frameSize) / sr;
     const sIdx = Math.max(0, r.startFrame * frameSize - padSamples);
     const eIdx = Math.min(n, r.endFrame * frameSize + padSamples);
-    // Merge if padded ranges overlap
-    if (islands.length > 0 && sIdx <= islands[islands.length - 1].eIdx) {
+    // Merge only if unpadded speech regions are closer than minPauseMs
+    if (islands.length > 0 && rawStartSec - islands[islands.length - 1].speechEndSec < minPauseMs / 1000) {
       islands[islands.length - 1].eIdx = Math.max(islands[islands.length - 1].eIdx, eIdx);
+      islands[islands.length - 1].speechEndSec = Math.max(
+        islands[islands.length - 1].speechEndSec,
+        rawEndSec,
+      );
     } else {
-      islands.push({ sIdx, eIdx });
+      islands.push({ sIdx, eIdx, speechStartSec: rawStartSec, speechEndSec: rawEndSec });
     }
   }
 
-  return islands.map(({ sIdx, eIdx }) => ({
+  return islands.map(({ sIdx, eIdx, speechStartSec, speechEndSec }) => ({
     startSec: sIdx / sr,
     endSec: eIdx / sr,
+    speechStartSec,
+    speechEndSec,
     samples: samples16k.subarray(sIdx, eIdx),
   }));
 }

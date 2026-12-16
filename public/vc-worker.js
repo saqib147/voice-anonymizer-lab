@@ -150,8 +150,9 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
     );
   }
 
-  // Split audio at long silences (>= 750ms) so Whisper never stops early after a dramatic pause
-  const islands = splitSpeechByPauses(src16k, SR_16K, 750, 160);
+  // Split audio at pauses (>= 450ms) so Whisper never stops early AND we capture exact pause durations
+  const totalSrcSec = src16k.length / SR_16K;
+  const islands = splitSpeechByPauses(src16k, SR_16K, 450, 160);
   let segments = [];
 
   for (let idx = 0; idx < islands.length; idx++) {
@@ -172,44 +173,53 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
       repetition_penalty: 1.2,
     });
 
-    const islandDur = island.endSec - island.startSec;
+    const speechStart = island.speechStartSec ?? island.startSec;
+    const speechEnd = island.speechEndSec ?? island.endSec;
+    const speechDur = Math.max(0.15, speechEnd - speechStart);
     const rawChunks = Array.isArray(sttOut?.chunks) ? sttOut.chunks : [];
-    let addedForIsland = 0;
+    const islandSegs = [];
 
     if (rawChunks.length > 0) {
       for (const c of rawChunks) {
         const txt = (c.text || '').trim();
         if (!txt) continue;
-        const [localS, localE] = Array.isArray(c.timestamp) ? c.timestamp : [0, islandDur];
-        const s = island.startSec + (typeof localS === 'number' ? localS : 0);
-        const e =
-          island.startSec +
-          (typeof localE === 'number' && localE > (localS || 0) ? localE : islandDur);
+        const [localS, localE] = Array.isArray(c.timestamp) ? c.timestamp : [0, speechDur];
+        const s = Math.max(speechStart, island.startSec + (typeof localS === 'number' ? localS : 0));
+        const e = Math.min(
+          speechEnd,
+          island.startSec + (typeof localE === 'number' && localE > (localS || 0) ? localE : island.endSec - island.startSec),
+        );
         const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
-        const dur = Math.max(0.2, e - s);
+        const dur = Math.max(0.15, e - s);
         let cursor = s;
         const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
         for (const sub of subSentences) {
           const subDur = (sub.length / totalChars) * dur;
-          segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
+          islandSegs.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
           cursor += subDur;
-          addedForIsland++;
         }
       }
     }
 
-    if (addedForIsland === 0) {
+    if (islandSegs.length === 0) {
       const txt = (sttOut?.text || '').trim();
       if (txt) {
         const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
-        let cursor = island.startSec;
+        let cursor = speechStart;
         const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
         for (const sub of subSentences) {
-          const subDur = (sub.length / totalChars) * Math.max(0.2, islandDur);
-          segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
+          const subDur = (sub.length / totalChars) * speechDur;
+          islandSegs.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
           cursor += subDur;
         }
       }
+    }
+
+    if (islandSegs.length > 0) {
+      // Anchor first and last segment of this island to exact measured VAD speech boundaries
+      islandSegs[0].startSec = speechStart;
+      islandSegs[islandSegs.length - 1].endSec = speechEnd;
+      segments.push(...islandSegs);
     }
   }
 
@@ -235,10 +245,9 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
     const kokoro = await getKokoro();
     const chosenVoice = voiceId || cfg.defaultVoice || 'af_heart';
 
-    // Preserve leading pause if speaker began after a short silence
-    if (matchProsody && sentenceProfiles.length > 0 && sentenceProfiles[0].startSec > 0.15) {
-      const leadSec = Math.min(1.5, sentenceProfiles[0].startSec);
-      const leadSamples = Math.floor(leadSec * outSr);
+    // Preserve exact leading pause before the speaker starts
+    if (matchProsody && sentenceProfiles.length > 0 && sentenceProfiles[0].startSec > 0.05) {
+      const leadSamples = Math.floor(sentenceProfiles[0].startSec * outSr);
       renderedParts.push(new Float32Array(leadSamples));
       totalLen += leadSamples;
     }
@@ -268,14 +277,23 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
 
       if (i < sentenceProfiles.length - 1) {
         const nextStart = sentenceProfiles[i + 1].startSec;
-        const currentCursorSec = totalLen / outSr;
-        // Align next sentence to original timeline (preserving dramatic pauses up to 3.5s)
-        const targetGapSec = Math.max(nextStart - sp.endSec, nextStart - currentCursorSec);
-        const gapMs = Math.max(140, Math.min(3500, Math.round(targetGapSec * 1000)));
-        const pauseMs = matchProsody ? gapMs : 200;
-        const silSamples = Math.floor((pauseMs / 1000) * outSr);
+        // Calculate exact pause from original audio (no artificial upper cap)
+        const exactPauseSec = Math.max(0.12, nextStart - sp.endSec);
+        const pauseSec = matchProsody ? exactPauseSec : 0.2;
+        const silSamples = Math.floor(pauseSec * outSr);
         renderedParts.push(new Float32Array(silSamples));
         totalLen += silSamples;
+      }
+    }
+
+    // Preserve exact trailing silence at the end of the original clip
+    if (matchProsody && sentenceProfiles.length > 0) {
+      const lastEnd = sentenceProfiles[sentenceProfiles.length - 1].endSec;
+      const trailSec = Math.max(0, totalSrcSec - lastEnd);
+      if (trailSec > 0.05) {
+        const trailSamples = Math.floor(trailSec * outSr);
+        renderedParts.push(new Float32Array(trailSamples));
+        totalLen += trailSamples;
       }
     }
   } else {
