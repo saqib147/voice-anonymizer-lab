@@ -654,6 +654,95 @@ export function analyzeSpeechProsody(samples16k, sr = SR_16K, transcript = '') {
 }
 
 /**
+ * Splits a 16 kHz speech waveform into speech islands separated by long pauses
+ * (>= minPauseMs), returning [{ startSec, endSec, samples }] with small padding
+ * so word onsets/tails are never clipped. Prevents Whisper from stopping early
+ * at dramatic multi-second pauses.
+ */
+export function splitSpeechByPauses(samples16k, sr = SR_16K, minPauseMs = 750, padMs = 160) {
+  const n = samples16k.length;
+  const totalSec = n / sr;
+  const frameSize = Math.floor(sr * 0.02); // 20ms frames
+  const numFrames = Math.floor(n / frameSize);
+  if (numFrames < 5) {
+    return [{ startSec: 0, endSec: totalSec, samples: samples16k }];
+  }
+
+  const rms = new Float32Array(numFrames);
+  let peakRms = 0;
+  for (let f = 0; f < numFrames; f++) {
+    let s = 0;
+    const base = f * frameSize;
+    for (let i = 0; i < frameSize; i++) {
+      const v = samples16k[base + i];
+      s += v * v;
+    }
+    const r = Math.sqrt(s / frameSize);
+    rms[f] = r;
+    if (r > peakRms) peakRms = r;
+  }
+
+  // Adaptive speech threshold: low enough to keep breaths/soft syllables, above noise floor
+  const thresh = Math.max(0.01, peakRms * 0.09);
+  const minPauseFrames = Math.max(10, Math.round(minPauseMs / 20));
+  const minSpeechFrames = 8; // >= 160ms
+
+  const rawRegions = [];
+  let inSpeech = false;
+  let speechStart = 0;
+  let silenceRun = 0;
+
+  for (let f = 0; f < numFrames; f++) {
+    if (rms[f] >= thresh) {
+      if (!inSpeech) {
+        inSpeech = true;
+        speechStart = f;
+      }
+      silenceRun = 0;
+    } else if (inSpeech) {
+      silenceRun++;
+      if (silenceRun >= minPauseFrames) {
+        const speechEnd = f - silenceRun + 1;
+        if (speechEnd - speechStart >= minSpeechFrames) {
+          rawRegions.push({ startFrame: speechStart, endFrame: speechEnd });
+        }
+        inSpeech = false;
+        silenceRun = 0;
+      }
+    }
+  }
+  if (inSpeech) {
+    const speechEnd = numFrames - silenceRun;
+    if (speechEnd - speechStart >= minSpeechFrames) {
+      rawRegions.push({ startFrame: speechStart, endFrame: speechEnd });
+    }
+  }
+
+  if (rawRegions.length === 0) {
+    return [{ startSec: 0, endSec: totalSec, samples: samples16k }];
+  }
+
+  const padSamples = Math.floor((padMs / 1000) * sr);
+  const islands = [];
+  for (const r of rawRegions) {
+    const sIdx = Math.max(0, r.startFrame * frameSize - padSamples);
+    const eIdx = Math.min(n, r.endFrame * frameSize + padSamples);
+    // Merge if padded ranges overlap
+    if (islands.length > 0 && sIdx <= islands[islands.length - 1].eIdx) {
+      islands[islands.length - 1].eIdx = Math.max(islands[islands.length - 1].eIdx, eIdx);
+    } else {
+      islands.push({ sIdx, eIdx });
+    }
+  }
+
+  return islands.map(({ sIdx, eIdx }) => ({
+    startSec: sIdx / sr,
+    endSec: eIdx / sr,
+    samples: samples16k.subarray(sIdx, eIdx),
+  }));
+}
+
+/**
  * Infers emotion/delivery from BOTH text context (punctuation, sentiment/intent cues)
  * and acoustic prosody (rate, pitch spread, energy) for a single sentence.
  */
@@ -668,7 +757,11 @@ export function analyzeSentenceDelivery(samples16k, sr, text, startSec, endSec) 
 
   const lower = (text || '').toLowerCase();
   let emotion = base.emotion;
-  let speedMul = base.ttsRate;
+  // Compute speaking rate against full segment duration so slow dramatic pacing is preserved
+  const segDurSec = Math.max(0.25, (eIdx - sIdx) / sr);
+  const segWords = (text || '').trim().split(/\s+/).filter(Boolean).length;
+  const segWpm = segWords > 0 ? (segWords / segDurSec) * 60 : base.wpm;
+  let speedMul = segWpm / 145;
   let pitchSemitones = Math.max(-2, Math.min(2, Math.round((base.ttsPitch - 1.0) * 8)));
   let shapedText = (text || '').trim();
 
@@ -680,25 +773,28 @@ export function analyzeSentenceDelivery(samples16k, sr, text, startSec, endSec) 
   if (isQuestion) {
     emotion = 'Inquisitive / Questioning';
     if (!/[?؟]$/.test(shapedText)) shapedText += '?';
-  } else if (isUrgentText || (base.volumeDb > -14 && base.wpm > 155)) {
+  } else if (isUrgentText || (base.volumeDb > -14 && segWpm > 155)) {
     emotion = 'Urgent / Emphatic';
-    speedMul = Math.min(1.25, Math.max(1.08, speedMul));
+    speedMul = Math.min(1.3, Math.max(1.06, speedMul));
     if (!/[!.?]$/.test(shapedText)) shapedText += '!';
-  } else if (isExcitedText || (base.pitchSpreadHz > 48 && base.wpm > 140)) {
+  } else if (isExcitedText || (base.pitchSpreadHz > 48 && segWpm > 140)) {
     emotion = 'Excited / Enthusiastic';
-    speedMul = Math.min(1.22, Math.max(1.04, speedMul));
+    speedMul = Math.min(1.25, Math.max(1.02, speedMul));
     pitchSemitones = Math.min(2, pitchSemitones + 1);
     if (!/[!.?]$/.test(shapedText)) shapedText += '!';
-  } else if (isSadCalmText || (base.volumeDb < -25 && base.wpm < 125)) {
+  } else if (segWpm < 95) {
+    emotion = base.volumeDb > -18 ? 'Dramatic / Slow' : 'Calm / Measured';
+  } else if (isSadCalmText || (base.volumeDb < -25 && segWpm < 125)) {
     emotion = 'Calm / Empathetic';
-    speedMul = Math.max(0.84, Math.min(0.95, speedMul));
+    speedMul = Math.min(0.95, speedMul);
   }
 
-  // Clamp Kokoro speed to natural human range (0.82x - 1.28x)
-  const kokoroSpeed = Number(Math.max(0.82, Math.min(1.28, speedMul)).toFixed(2));
+  // Allow Kokoro to slow down cleanly to 0.65x for dramatic/slow speech, up to 1.32x for fast speech
+  const kokoroSpeed = Number(Math.max(0.65, Math.min(1.32, speedMul)).toFixed(2));
 
   return {
     ...base,
+    wpm: Math.round(segWpm),
     text: shapedText,
     emotion,
     kokoroSpeed,

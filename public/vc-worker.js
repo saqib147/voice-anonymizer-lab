@@ -15,6 +15,7 @@ import {
   extractLogF0,
   knnMatchFeatures,
   peakNormalize,
+  splitSpeechByPauses,
 } from './audio-dsp.js';
 
 // Load onnxruntime-web as an ES module inside the worker
@@ -149,56 +150,74 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
     );
   }
 
-  postStatus('Transcribing speech with timing behind the scenes...');
-  const sttOut = await whisperPipeline(src16k, {
-    language: cfg.whisperLang,
-    task: 'transcribe',
-    chunk_length_s: 30,
-    stride_length_s: 5,
-    return_timestamps: true,
-    condition_on_previous_text: false,
-    no_repeat_ngram_size: 3,
-    repetition_penalty: 1.2,
-  });
-  const rawTranscript = (sttOut?.text || '').trim();
-  if (!rawTranscript) {
-    throw new Error('No speech detected in the recording. Please speak clearly and try again.');
-  }
-
-  // Build sentence/phrase segments with exact timestamps from Whisper chunks or punctuation
+  // Split audio at long silences (>= 750ms) so Whisper never stops early after a dramatic pause
+  const islands = splitSpeechByPauses(src16k, SR_16K, 750, 160);
   let segments = [];
-  const rawChunks = Array.isArray(sttOut?.chunks) ? sttOut.chunks : [];
-  if (rawChunks.length > 0) {
-    for (const c of rawChunks) {
-      const txt = (c.text || '').trim();
-      if (!txt) continue;
-      const [s, e] = Array.isArray(c.timestamp) ? c.timestamp : [0, src16k.length / SR_16K];
-      // Further split multi-sentence Whisper chunks proportionally by length
-      const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
-      const dur = Math.max(0.2, (e || src16k.length / SR_16K) - (s || 0));
-      let cursor = s || 0;
-      const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
-      for (const sub of subSentences) {
-        const subDur = (sub.length / totalChars) * dur;
-        segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
-        cursor += subDur;
+
+  for (let idx = 0; idx < islands.length; idx++) {
+    const island = islands[idx];
+    postStatus(
+      islands.length > 1
+        ? `Transcribing speech section ${idx + 1}/${islands.length}...`
+        : 'Transcribing speech with timing behind the scenes...',
+    );
+    const sttOut = await whisperPipeline(island.samples, {
+      language: cfg.whisperLang,
+      task: 'transcribe',
+      chunk_length_s: 30,
+      stride_length_s: 5,
+      return_timestamps: true,
+      condition_on_previous_text: false,
+      no_repeat_ngram_size: 3,
+      repetition_penalty: 1.2,
+    });
+
+    const islandDur = island.endSec - island.startSec;
+    const rawChunks = Array.isArray(sttOut?.chunks) ? sttOut.chunks : [];
+    let addedForIsland = 0;
+
+    if (rawChunks.length > 0) {
+      for (const c of rawChunks) {
+        const txt = (c.text || '').trim();
+        if (!txt) continue;
+        const [localS, localE] = Array.isArray(c.timestamp) ? c.timestamp : [0, islandDur];
+        const s = island.startSec + (typeof localS === 'number' ? localS : 0);
+        const e =
+          island.startSec +
+          (typeof localE === 'number' && localE > (localS || 0) ? localE : islandDur);
+        const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
+        const dur = Math.max(0.2, e - s);
+        let cursor = s;
+        const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
+        for (const sub of subSentences) {
+          const subDur = (sub.length / totalChars) * dur;
+          segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
+          cursor += subDur;
+          addedForIsland++;
+        }
       }
     }
-  }
-  if (segments.length === 0) {
-    const subSentences = rawTranscript.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
-    const totalDur = src16k.length / SR_16K;
-    const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
-    let cursor = 0;
-    for (const sub of subSentences) {
-      const subDur = (sub.length / totalChars) * totalDur;
-      segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
-      cursor += subDur;
+
+    if (addedForIsland === 0) {
+      const txt = (sttOut?.text || '').trim();
+      if (txt) {
+        const subSentences = txt.split(/(?<=[.!?।،۔])\s+/).map((x) => x.trim()).filter(Boolean);
+        let cursor = island.startSec;
+        const totalChars = Math.max(1, subSentences.reduce((acc, str) => acc + str.length, 0));
+        for (const sub of subSentences) {
+          const subDur = (sub.length / totalChars) * Math.max(0.2, islandDur);
+          segments.push({ text: sub, startSec: cursor, endSec: cursor + subDur });
+          cursor += subDur;
+        }
+      }
     }
   }
 
   segments = cleanAndDedupeSegments(segments);
-  const transcript = segments.map((s) => s.text).join(' ').trim() || rawTranscript;
+  const transcript = segments.map((s) => s.text).join(' ').trim();
+  if (!transcript) {
+    throw new Error('No speech detected in the recording. Please speak clearly and try again.');
+  }
 
   postStatus('Analyzing per-sentence emotion, tone, volume, rate & pauses...');
   const overallProsody = analyzeSpeechProsody(src16k, SR_16K, transcript);
@@ -215,6 +234,15 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
   if (cfg.useKokoro) {
     const kokoro = await getKokoro();
     const chosenVoice = voiceId || cfg.defaultVoice || 'af_heart';
+
+    // Preserve leading pause if speaker began after a short silence
+    if (matchProsody && sentenceProfiles.length > 0 && sentenceProfiles[0].startSec > 0.15) {
+      const leadSec = Math.min(1.5, sentenceProfiles[0].startSec);
+      const leadSamples = Math.floor(leadSec * outSr);
+      renderedParts.push(new Float32Array(leadSamples));
+      totalLen += leadSamples;
+    }
+
     for (let i = 0; i < sentenceProfiles.length; i++) {
       const sp = sentenceProfiles[i];
       postStatus(`Synthesizing sentence ${i + 1}/${sentenceProfiles.length} (${sp.emotion})...`);
@@ -240,7 +268,10 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
 
       if (i < sentenceProfiles.length - 1) {
         const nextStart = sentenceProfiles[i + 1].startSec;
-        const gapMs = Math.max(140, Math.min(1100, Math.round((nextStart - sp.endSec) * 1000)));
+        const currentCursorSec = totalLen / outSr;
+        // Align next sentence to original timeline (preserving dramatic pauses up to 3.5s)
+        const targetGapSec = Math.max(nextStart - sp.endSec, nextStart - currentCursorSec);
+        const gapMs = Math.max(140, Math.min(3500, Math.round(targetGapSec * 1000)));
         const pauseMs = matchProsody ? gapMs : 200;
         const silSamples = Math.floor((pauseMs / 1000) * outSr);
         renderedParts.push(new Float32Array(silSamples));
