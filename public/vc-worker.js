@@ -322,24 +322,28 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
 
     const crossIsland = w.islandIdx !== curClause.islandIdx;
     const rawGapSec = Math.max(0, w.startSec - curClause.endSec);
-    // Verify against actual waveform energy so trailing vowels/reverb don't create false pauses
+    // Trust Whisper's speech-aware word gap directly (works even with background music/noise),
+    // and also allow real waveform silence to catch pauses if Whisper timestamps are tight.
     const realSilentSec = crossIsland
       ? rawGapSec
-      : rawGapSec >= 0.2
-        ? measureRealSilenceSec(src16k, SR_16K, curClause.endSec - 0.06, w.startSec + 0.06, srcPeakRms)
+      : rawGapSec >= 0.15
+        ? measureRealSilenceSec(src16k, SR_16K, curClause.endSec, w.startSec, srcPeakRms)
         : 0;
+    const effectiveGapSec = Math.max(rawGapSec, realSilentSec);
 
     const endsSentence = /[.!?।،۔]$/.test(curClause.text);
+    const endsCommaOrPause = /[,;:—…]$/.test(curClause.text);
     const shouldSplit =
       crossIsland ||
-      realSilentSec >= 0.36 ||
-      (endsSentence && realSilentSec >= 0.18) ||
-      curClause.wordCount >= 24;
+      effectiveGapSec >= 0.34 ||
+      endsSentence ||
+      (endsCommaOrPause && effectiveGapSec >= 0.22) ||
+      curClause.wordCount >= 22;
 
     if (shouldSplit) {
-      curClause.pauseAfterSec = crossIsland
-        ? Math.max(0.25, rawGapSec)
-        : Math.max(0.16, realSilentSec);
+      // Preserve natural measured gap; for sentence boundaries ensure at least a clean 0.28s breath pause
+      const minPause = endsSentence ? 0.28 : 0.2;
+      curClause.pauseAfterSec = Math.min(3.0, Math.max(minPause, effectiveGapSec));
       segments.push(curClause);
       curClause = {
         text: w.text,
