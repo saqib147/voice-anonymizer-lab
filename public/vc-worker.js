@@ -104,14 +104,29 @@ function normalizeForDedupe(str) {
     .trim();
 }
 
+function stripNonSpeechTags(str) {
+  return str
+    // Remove Whisper sound-effect / stage-direction tags: *sigh*, [Music], (groans), <...>
+    .replace(/\*[^*]{1,40}\*/g, ' ')
+    .replace(/\[[^\]]{1,40}\]/g, ' ')
+    .replace(/\([^)]{1,40}\)/g, ' ')
+    .replace(/<[^>]{1,40}>/g, ' ')
+    // Remove musical symbols and stray markdown/punctuation symbols TTS would read aloud
+    .replace(/[♪♫*_#~^|`\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function cleanAndDedupeSegments(rawSegments) {
   const cleaned = [];
   let prevNorm = '';
   let repeatCount = 0;
 
   for (const seg of rawSegments) {
+    // Strip stage directions (*sigh*, [Music], (laughs)) and stray symbols first
+    let text = stripNonSpeechTags(seg.text);
     // Collapse intra-sentence repeated phrases (e.g. "I am not good. I am not good.")
-    let text = seg.text.replace(/\b(\w+(?:\s+\w+){1,6})(?:[\s,.;:!?]+\1){2,}/gi, '$1').trim();
+    text = text.replace(/\b(\w+(?:\s+\w+){1,6})(?:[\s,.;:!?]+\1){2,}/gi, '$1').trim();
     if (!text) continue;
 
     const norm = normalizeForDedupe(text);
