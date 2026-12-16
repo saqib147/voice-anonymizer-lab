@@ -1,7 +1,6 @@
 import {
   OV2_SR,
   SR_16K,
-  analyzeSpeechProsody,
   decodeAndResample,
   encodeCleanWav,
 } from './audio-dsp.js';
@@ -16,9 +15,6 @@ let mediaRecorder = null;
 let recordedChunks = [];
 let recordTimer = null;
 let recordStartMs = 0;
-let speechRecognition = null;
-let lastSttPayload = null;
-let ttsRunToken = 0;
 
 let worker = null;
 let jobCounter = 0;
@@ -32,15 +28,6 @@ function setStatus(text, isBusy = false) {
   $('statusSpinner').classList.toggle('hidden', !isBusy);
 }
 
-function updateConvertButtonState() {
-  if (selectedModelId === 'stt_tts') {
-    const hasText = $('sttTranscript').value.trim().length > 0;
-    $('convertBtn').disabled = !hasText;
-  } else {
-    $('convertBtn').disabled = !sourceRawBuffer;
-  }
-}
-
 function getWorker() {
   if (worker) return worker;
   worker = new Worker('./vc-worker.js', { type: 'module' });
@@ -52,7 +39,12 @@ function getWorker() {
       const resolve = activeJobResolve;
       activeJobResolve = null;
       activeJobReject = null;
-      resolve({ samples: new Float32Array(msg.samples), sampleRate: msg.sampleRate });
+      resolve({
+        samples: new Float32Array(msg.samples),
+        sampleRate: msg.sampleRate,
+        prosody: msg.prosody || null,
+        transcript: msg.transcript || null,
+      });
     } else if (msg.type === 'error' && activeJobReject) {
       const reject = activeJobReject;
       activeJobResolve = null;
@@ -71,13 +63,13 @@ function getWorker() {
   return worker;
 }
 
-function runWorkerConversion(payload) {
+function runWorkerConversion(payload, transferList) {
   const w = getWorker();
   const id = ++jobCounter;
   return new Promise((resolve, reject) => {
     activeJobResolve = resolve;
     activeJobReject = reject;
-    w.postMessage({ id, ...payload }, [payload.srcSamples, payload.refSamples]);
+    w.postMessage({ id, ...payload }, transferList);
   });
 }
 
@@ -88,13 +80,10 @@ function getSelectedModel() {
 function syncModePanels() {
   const isStt = selectedModelId === 'stt_tts';
   $('neuralOptionsWrap').classList.toggle('hidden', isStt);
-  $('neuralOutputWrap').classList.toggle('hidden', isStt);
   $('sttTtsOptionsWrap').classList.toggle('hidden', !isStt);
-  $('sttOutputWrap').classList.toggle('hidden', !isStt);
-  $('convertBtn').textContent = isStt
-    ? 'Analyze & Speak (STT → TTS)'
-    : 'Convert Voice (100% Local)';
-  updateConvertButtonState();
+  if (!isStt) {
+    $('sttProsodySummary').classList.add('hidden');
+  }
 }
 
 function renderModelSelector() {
@@ -146,48 +135,6 @@ function renderComparisonTable() {
   ).join('');
 }
 
-// --- TTS Voices ---
-function populateTtsVoices() {
-  const select = $('ttsVoiceSelect');
-  if (!('speechSynthesis' in window)) {
-    select.innerHTML = '<option value="">Browser TTS unavailable</option>';
-    return;
-  }
-  const voices = window.speechSynthesis.getVoices() || [];
-  const chosenLang = ($('sttLang').value || 'en-US').toLowerCase();
-  const langPrefix = chosenLang.split('-')[0];
-
-  const sorted = [...voices].sort((a, b) => {
-    const aExact = a.lang.toLowerCase() === chosenLang ? 2 : a.lang.toLowerCase().startsWith(langPrefix) ? 1 : 0;
-    const bExact = b.lang.toLowerCase() === chosenLang ? 2 : b.lang.toLowerCase().startsWith(langPrefix) ? 1 : 0;
-    if (aExact !== bExact) return bExact - aExact;
-    return a.name.localeCompare(b.name);
-  });
-
-  if (sorted.length === 0) {
-    select.innerHTML = '<option value="">System Default Voice</option>';
-    return;
-  }
-  select.innerHTML = sorted
-    .map((v, i) => `<option value="${v.name}" ${i === 0 ? 'selected' : ''}>${v.name} (${v.lang})</option>`)
-    .join('');
-}
-
-if ('speechSynthesis' in window) {
-  populateTtsVoices();
-  window.speechSynthesis.onvoiceschanged = populateTtsVoices;
-}
-$('sttLang').addEventListener('change', populateTtsVoices);
-$('sttTranscript').addEventListener('input', updateConvertButtonState);
-
-// --- Expressive Segment-by-Segment TTS Playback ---
-function stopTtsPlayback() {
-  ttsRunToken++;
-  if ('speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-  }
-}
-
 function renderProsodyGrid(prosody) {
   const pauseDesc =
     prosody.pauses.length > 0
@@ -197,87 +144,31 @@ function renderProsodyGrid(prosody) {
     <div class="prosody-pill">
       <div class="prosody-k">Emotion / Delivery</div>
       <div class="prosody-v">${prosody.emotion}</div>
-      <div class="prosody-s">Auto-matched</div>
+      <div class="prosody-s">Matched automatically</div>
     </div>
     <div class="prosody-pill">
       <div class="prosody-k">Tone / Pitch</div>
       <div class="prosody-v">${prosody.toneLabel}</div>
-      <div class="prosody-s">${prosody.medianPitchHz} Hz (TTS ${prosody.ttsPitch}x)</div>
+      <div class="prosody-s">${prosody.medianPitchHz} Hz</div>
     </div>
     <div class="prosody-pill">
       <div class="prosody-k">Volume</div>
       <div class="prosody-v">${prosody.volumeLabel}</div>
-      <div class="prosody-s">${prosody.volumeDb} dB (TTS ${Math.round(prosody.ttsVolume * 100)}%)</div>
+      <div class="prosody-s">${prosody.volumeDb} dB</div>
     </div>
     <div class="prosody-pill">
       <div class="prosody-k">Speaking Rate</div>
       <div class="prosody-v">${prosody.wpm} WPM</div>
-      <div class="prosody-s">TTS rate ${prosody.ttsRate}x</div>
+      <div class="prosody-s">${prosody.wordCount} words</div>
     </div>
     <div class="prosody-pill">
-      <div class="prosody-k">Pauses Detected</div>
+      <div class="prosody-k">Pauses</div>
       <div class="prosody-v">${prosody.pauses.length} pause${prosody.pauses.length === 1 ? '' : 's'}</div>
       <div class="prosody-s">${pauseDesc}</div>
     </div>
   `;
+  $('sttProsodySummary').classList.remove('hidden');
 }
-
-async function speakWithProsody(transcript, prosody, matchProsody) {
-  if (!('speechSynthesis' in window)) {
-    throw new Error('SpeechSynthesis is not supported in this browser.');
-  }
-  stopTtsPlayback();
-  const myToken = ++ttsRunToken;
-
-  const voices = window.speechSynthesis.getVoices() || [];
-  const chosenVoiceName = $('ttsVoiceSelect').value;
-  const voice = voices.find((v) => v.name === chosenVoiceName) || null;
-  const lang = $('sttLang').value || 'en-US';
-
-  // Split into natural phrases by punctuation, or distribute across detected pauses
-  let chunks = transcript
-    .split(/(?<=[.!?،۔,;:])\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (chunks.length === 1 && matchProsody && prosody.pauses.length > 0) {
-    const words = transcript.trim().split(/\s+/);
-    const parts = Math.min(prosody.pauses.length + 1, Math.max(1, Math.floor(words.length / 2)));
-    if (parts > 1) {
-      chunks = [];
-      const per = Math.ceil(words.length / parts);
-      for (let i = 0; i < words.length; i += per) {
-        chunks.push(words.slice(i, i + per).join(' '));
-      }
-    }
-  }
-
-  for (let i = 0; i < chunks.length; i++) {
-    if (myToken !== ttsRunToken) return;
-    await new Promise((resolve) => {
-      const utter = new SpeechSynthesisUtterance(chunks[i]);
-      if (voice) utter.voice = voice;
-      utter.lang = voice?.lang || lang;
-      utter.rate = matchProsody ? prosody.ttsRate : 1.0;
-      utter.pitch = matchProsody ? prosody.ttsPitch : 1.0;
-      utter.volume = matchProsody ? prosody.ttsVolume : 1.0;
-      utter.onend = resolve;
-      utter.onerror = resolve;
-      window.speechSynthesis.speak(utter);
-    });
-    if (myToken !== ttsRunToken) return;
-    if (i < chunks.length - 1 && matchProsody) {
-      const pauseMs = prosody.pauses[i]?.durationMs ?? 280;
-      await new Promise((r) => setTimeout(r, Math.min(1200, pauseMs)));
-    }
-  }
-}
-
-$('replayTtsBtn').addEventListener('click', () => {
-  if (!lastSttPayload) return;
-  void speakWithProsody(lastSttPayload.transcript, lastSttPayload.prosody, lastSttPayload.matchProsody);
-});
-$('stopTtsBtn').addEventListener('click', stopTtsPlayback);
 
 async function setSourceFromBuffer(arrayBuffer, label) {
   sourceRawBuffer = arrayBuffer.slice(0);
@@ -289,7 +180,7 @@ async function setSourceFromBuffer(arrayBuffer, label) {
   player.src = url;
   player.dataset.blobUrl = url;
   $('sourceInfo').textContent = `${label} (${(previewSamples.length / OV2_SR).toFixed(1)}s)`;
-  updateConvertButtonState();
+  $('convertBtn').disabled = false;
 }
 
 async function getReferenceBuffer(choice) {
@@ -309,13 +200,10 @@ async function getReferenceBuffer(choice) {
   return buf;
 }
 
-// --- Recording (with simultaneous live Web Speech STT) ---
+// --- Recording ---
 $('recordBtn').addEventListener('click', async () => {
   if (mediaRecorder && mediaRecorder.state === 'recording') {
     mediaRecorder.stop();
-    if (speechRecognition) {
-      try { speechRecognition.stop(); } catch {}
-    }
     return;
   }
   try {
@@ -346,35 +234,6 @@ $('recordBtn').addEventListener('click', async () => {
       await setSourceFromBuffer(buf, 'Mic recording');
       setStatus('Ready to convert.', false);
     };
-
-    // Start live Web Speech API transcription in parallel (works in Chrome/Edge, supports Urdu & English)
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRec) {
-      try {
-        speechRecognition = new SpeechRec();
-        speechRecognition.lang = $('sttLang').value || 'en-US';
-        speechRecognition.continuous = true;
-        speechRecognition.interimResults = true;
-        let finalTranscript = '';
-        $('sttTranscript').value = '';
-        speechRecognition.onresult = (event) => {
-          let interim = '';
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            const txt = event.results[i][0].transcript;
-            if (event.results[i].isFinal) {
-              finalTranscript += txt + ' ';
-            } else {
-              interim += txt;
-            }
-          }
-          $('sttTranscript').value = (finalTranscript + interim).trim();
-          updateConvertButtonState();
-        };
-        speechRecognition.onerror = () => {};
-        speechRecognition.start();
-      } catch {}
-    }
-
     mediaRecorder.start();
     recordStartMs = Date.now();
     $('recordBtn').textContent = 'Stop Recording';
@@ -410,9 +269,6 @@ $('sampleBtn').addEventListener('click', async () => {
     const resp = await fetch('/voices/source.wav');
     const buf = await resp.arrayBuffer();
     await setSourceFromBuffer(buf, 'Sample clip (source.wav)');
-    $('sttTranscript').value =
-      'The quick brown fox jumps over the lazy dog. Voice conversion changes who is speaking, but not what is said. Listen closely and compare the engines.';
-    updateConvertButtonState();
     setStatus('Ready to convert.', false);
   } catch (err) {
     setStatus(`Failed to load sample: ${err.message}`, false);
@@ -446,82 +302,54 @@ $('pitchRange').addEventListener('input', () => {
   const v = Number($('pitchRange').value);
   $('pitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
 });
+$('sttPitchRange').addEventListener('input', () => {
+  const v = Number($('sttPitchRange').value);
+  $('sttPitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
+});
 
-// --- Convert ---
+// --- Unified One-Click Convert (all models run in Web Worker -> WAV output) ---
 $('convertBtn').addEventListener('click', async () => {
+  if (!sourceRawBuffer) return;
+  $('convertBtn').disabled = true;
   const model = getSelectedModel();
   const t0 = performance.now();
 
-  // --- Mode A: Prosody-Guided STT / TTS ---
-  if (model.id === 'stt_tts') {
-    const transcript = $('sttTranscript').value.trim();
-    if (!transcript) {
-      setStatus('Please record with mic or type a transcript first.', false);
-      return;
-    }
-    $('convertBtn').disabled = true;
-    try {
-      setStatus('Extracting tone, volume, emotion, rate & pauses...', true);
-      let prosody;
-      if (sourceRawBuffer) {
-        const src16k = await decodeAndResample(sourceRawBuffer, SR_16K);
-        prosody = analyzeSpeechProsody(src16k, SR_16K, transcript);
-      } else {
-        prosody = {
-          totalSec: 0,
-          activeSec: 0,
-          wordCount: transcript.split(/\s+/).length,
-          wpm: 145,
-          ttsRate: 1.0,
-          volumeDb: -18,
-          volumeLabel: 'Normal',
-          ttsVolume: 0.9,
-          medianPitchHz: 155,
-          pitchSpreadHz: 25,
-          toneLabel: 'Balanced',
-          ttsPitch: 1.0,
-          emotion: 'Neutral / Conversational',
-          pauses: [],
-        };
-      }
-      renderProsodyGrid(prosody);
-      const matchProsody = $('matchProsodyToggle').checked;
-      lastSttPayload = { transcript, prosody, matchProsody };
-      $('replayTtsBtn').disabled = false;
-
-      const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-      setStatus(`Analyzed in ${elapsed}s — speaking synthetic TTS with matched delivery...`, false);
-      await speakWithProsody(transcript, prosody, matchProsody);
-      setStatus(`Done in ${elapsed}s — 100% forensic-proof (zero original audio).`, false);
-    } catch (err) {
-      setStatus(`STT/TTS failed: ${err.message}`, false);
-    } finally {
-      updateConvertButtonState();
-    }
-    return;
-  }
-
-  // --- Mode B: Neural Voice Conversion (in Web Worker) ---
-  if (!sourceRawBuffer) return;
-  $('convertBtn').disabled = true;
-  const refChoice = $('targetVoice').value;
-
   try {
     const targetSr = model.sampleRate;
-    setStatus(`Resampling audio to ${targetSr / 1000} kHz...`, true);
+    setStatus(`Preparing ${targetSr / 1000} kHz audio...`, true);
     const srcSamples = await decodeAndResample(sourceRawBuffer, targetSr);
-    const refBuf = await getReferenceBuffer(refChoice);
-    const refSamples = await decodeAndResample(refBuf, targetSr);
 
-    const result = await runWorkerConversion({
-      modelId: model.id,
-      srcSamples: srcSamples.buffer,
-      refSamples: refSamples.buffer,
-      refKey: refChoice,
-      strength: Number($('strengthRange').value) / 100,
-      pitchShift: Number($('pitchRange').value),
-      noiseGate: $('noiseGateToggle').checked,
-    });
+    let result;
+    if (model.id === 'stt_tts') {
+      result = await runWorkerConversion(
+        {
+          modelId: 'stt_tts',
+          srcSamples: srcSamples.buffer,
+          sttLang: $('sttLang').value,
+          matchProsody: $('matchProsodyToggle').checked,
+          pitchShift: Number($('sttPitchRange').value),
+        },
+        [srcSamples.buffer],
+      );
+      if (result.prosody) renderProsodyGrid(result.prosody);
+    } else {
+      $('sttProsodySummary').classList.add('hidden');
+      const refChoice = $('targetVoice').value;
+      const refBuf = await getReferenceBuffer(refChoice);
+      const refSamples = await decodeAndResample(refBuf, targetSr);
+      result = await runWorkerConversion(
+        {
+          modelId: model.id,
+          srcSamples: srcSamples.buffer,
+          refSamples: refSamples.buffer,
+          refKey: refChoice,
+          strength: Number($('strengthRange').value) / 100,
+          pitchShift: Number($('pitchRange').value),
+          noiseGate: $('noiseGateToggle').checked,
+        },
+        [srcSamples.buffer, refSamples.buffer],
+      );
+    }
 
     const wavBlob = encodeCleanWav(result.samples, result.sampleRate);
     const url = URL.createObjectURL(wavBlob);
@@ -542,7 +370,7 @@ $('convertBtn').addEventListener('click', async () => {
     console.error(err);
     setStatus(`Conversion failed: ${err.message}`, false);
   } finally {
-    updateConvertButtonState();
+    $('convertBtn').disabled = false;
   }
 });
 

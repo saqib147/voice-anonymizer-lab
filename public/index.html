@@ -155,36 +155,31 @@
           </label>
         </div>
 
-        <!-- STT / TTS Options -->
+        <!-- STT / TTS Options (runs 100% behind the scenes on Convert) -->
         <div id="sttTtsOptionsWrap" class="hidden">
           <div class="grid-2" style="margin-top:0;">
             <div>
-              <label class="muted" style="display:block;margin-top:0;">Speech Language (STT &amp; TTS)</label>
+              <label class="muted" style="display:block;margin-top:0;">Spoken Language</label>
               <select id="sttLang">
-                <option value="en-US">English (US)</option>
-                <option value="ur-PK">Urdu (Pakistan)</option>
-                <option value="hi-IN">Hindi (India)</option>
+                <option value="en-US">English</option>
+                <option value="ur-PK">Urdu / Hindi</option>
                 <option value="ar-SA">Arabic</option>
                 <option value="es-ES">Spanish</option>
                 <option value="fr-FR">French</option>
               </select>
             </div>
             <div>
-              <label class="muted" style="display:block;margin-top:0;">Synthetic TTS Voice</label>
-              <select id="ttsVoiceSelect"></select>
+              <div class="slider-label" style="margin-top:4px;">
+                <span>Extra Pitch Shift</span>
+                <span id="sttPitchVal" class="mono">0 st</span>
+              </div>
+              <input id="sttPitchRange" type="range" min="-6" max="6" step="1" value="0" />
             </div>
-          </div>
-
-          <div style="margin-top:12px;">
-            <label class="muted" style="display:block;margin-top:0;">
-              Live Transcript (auto-filled when you click Record Mic — or edit/type manually)
-            </label>
-            <textarea id="sttTranscript" rows="3" placeholder="Speak into your mic to transcribe automatically, or type/edit text here..."></textarea>
           </div>
 
           <label class="check-row">
             <input id="matchProsodyToggle" type="checkbox" checked />
-            Automatically match extracted tone, volume, emotion, speaking rate &amp; pauses
+            Automatically match tone, volume, emotion, speaking rate &amp; pauses behind the scenes
           </label>
         </div>
       </section>
@@ -201,8 +196,8 @@
           </div>
         </div>
 
-        <!-- Neural VC Audio Output -->
-        <div id="neuralOutputWrap" class="divider">
+        <!-- Unified Converted Audio Output -->
+        <div class="divider">
           <div class="row" style="justify-content:space-between;margin-bottom:8px;">
             <span class="card-title" style="margin:0;">Converted Output (Metadata Stripped)</span>
             <a id="downloadLink" download="anonymized-voice.wav" class="link pointer-events-none opacity-40">
@@ -212,18 +207,10 @@
           <audio id="convertedAudio" controls></audio>
         </div>
 
-        <!-- STT / TTS Prosody Breakdown & Playback -->
-        <div id="sttOutputWrap" class="divider hidden">
-          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-            <span class="card-title" style="margin:0;">Extracted Delivery &amp; Prosody (Zero Original Audio)</span>
-            <div class="row">
-              <button id="replayTtsBtn" type="button" disabled class="btn btn-indigo" style="padding:6px 12px;font-size:12px;">Replay TTS</button>
-              <button id="stopTtsBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;">Stop</button>
-            </div>
-          </div>
-          <div id="prosodyGrid" class="prosody-grid">
-            <div class="prosody-pill"><div class="prosody-k">Status</div><div class="prosody-v">Waiting</div><div class="prosody-s">Record or enter text</div></div>
-          </div>
+        <!-- Compact Detected Delivery Summary (shown after STT/TTS conversion) -->
+        <div id="sttProsodySummary" class="divider hidden">
+          <span class="card-title" style="display:block;margin-bottom:8px;">Detected Delivery &amp; Prosody (Applied Automatically)</span>
+          <div id="prosodyGrid" class="prosody-grid"></div>
         </div>
       </section>
 

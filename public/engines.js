@@ -12,16 +12,16 @@ import {
 export const MODEL_CATALOG = [
   {
     id: 'stt_tts',
-    name: 'STT / TTS (Prosody-Guided)',
-    badge: '100% Forensic-Proof & Instant',
-    sizeMb: '0 MB (Instant)',
+    name: 'STT / TTS (Whisper + MMS)',
+    badge: '100% Forensic-Proof & Clear Words',
+    sizeMb: '~75 MB (INT8)',
     sampleRate: SR_16K,
-    license: 'Built-in Web APIs',
-    multilingual: 'Any language (English, Urdu, Arabic, Hindi...)',
-    speed: 'Instant (< 0.2s)',
+    license: 'MIT / CC-BY-NC (Meta MMS)',
+    multilingual: 'English, Urdu/Hindi, Arabic, Spanish, French',
+    speed: 'Fast (after first cache)',
     whyBetter:
-      'Transcribes your exact words while extracting tone, volume, emotion, speaking rate, and pauses from your recording—then discards 100% of your original audio and resynthesizes speech using a synthetic TTS voice matched to your delivery. Maximum forensic anonymity with crystal-clear Urdu & English intelligibility.',
-    tradeoff: 'Sounds slightly more synthetic/narrator-like than neural VC, and live speech transcription works best in Chrome/Edge (uploaded files allow typing/editing the transcript).',
+      'Runs Whisper Tiny STT + prosody extraction (tone, volume, emotion, rate, pauses) + MMS-TTS completely behind the scenes and outputs a clean downloadable WAV. Discards 100% of your original voice waves for maximum forensic anonymity and crystal-clear speech.',
+    tradeoff: 'Sounds slightly more synthetic than neural voice conversion, and first run downloads Whisper + the selected language TTS voice once.',
   },
   {
     id: 'knnvc',
