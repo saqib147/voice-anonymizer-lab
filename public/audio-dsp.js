@@ -751,6 +751,31 @@ export function splitSpeechByPauses(samples16k, sr = SR_16K, minPauseMs = 750, p
 }
 
 /**
+ * Measures the actual silent duration (in seconds) inside the waveform between
+ * t1Sec and t2Sec using 20ms RMS frames, ignoring trailing vowel tails/reverb.
+ */
+export function measureRealSilenceSec(samples16k, sr, t1Sec, t2Sec, peakRef = 0.25) {
+  const sIdx = Math.max(0, Math.floor(Math.max(0, t1Sec) * sr));
+  const eIdx = Math.min(samples16k.length, Math.floor(Math.max(t1Sec, t2Sec) * sr));
+  if (eIdx <= sIdx) return 0;
+
+  const frameSize = Math.floor(sr * 0.02); // 20ms
+  const thresh = Math.max(0.012, peakRef * 0.09);
+  let silentFrames = 0;
+  for (let pos = sIdx; pos + frameSize <= eIdx; pos += frameSize) {
+    let sumSq = 0;
+    for (let i = 0; i < frameSize; i++) {
+      const v = samples16k[pos + i];
+      sumSq += v * v;
+    }
+    if (Math.sqrt(sumSq / frameSize) < thresh) {
+      silentFrames++;
+    }
+  }
+  return (silentFrames * 20) / 1000;
+}
+
+/**
  * Infers emotion/delivery from BOTH text context (punctuation, sentiment/intent cues)
  * and acoustic prosody (rate, pitch spread, energy) for a single sentence.
  */

@@ -14,6 +14,7 @@ import {
   conditionSpeechAudio,
   extractLogF0,
   knnMatchFeatures,
+  measureRealSilenceSec,
   peakNormalize,
   splitSpeechByPauses,
 } from './audio-dsp.js';
@@ -228,8 +229,17 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
   // Split for Whisper ONLY at long silences (>= 1600ms) so Whisper runs 1-2x instead of 10x
   // (Whisper always pads every call to 30s internally, so fewer calls = 5-8x faster + better context)
   const totalSrcSec = src16k.length / SR_16K;
+  // Measure overall peak RMS once so real-silence measurement is accurately calibrated
+  let srcPeakRms = 0.05;
+  for (let p = 0; p + 320 <= src16k.length; p += 320) {
+    let sq = 0;
+    for (let i = 0; i < 320; i++) sq += src16k[p + i] * src16k[p + i];
+    const r = Math.sqrt(sq / 320);
+    if (r > srcPeakRms) srcPeakRms = r;
+  }
+
   const islands = splitSpeechByPauses(src16k, SR_16K, 1600, 160);
-  let segments = [];
+  const allWords = [];
 
   for (let idx = 0; idx < islands.length; idx++) {
     const island = islands[idx];
@@ -238,73 +248,116 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
         ? `Transcribing section ${idx + 1}/${islands.length} (${whisperDeviceUsed.toUpperCase()})...`
         : `Transcribing speech (${whisperDeviceUsed.toUpperCase()})...`,
     );
-    const sttOut = await sttPipe(island.samples, {
+
+    const baseOpts = {
       language: cfg.whisperLang,
       task: 'transcribe',
       chunk_length_s: 30,
       stride_length_s: 5,
-      return_timestamps: true,
       condition_on_previous_text: false,
       no_repeat_ngram_size: 3,
       repetition_penalty: 1.2,
-    });
+    };
+
+    let sttOut;
+    try {
+      sttOut = await sttPipe(island.samples, { ...baseOpts, return_timestamps: 'word' });
+    } catch {
+      sttOut = await sttPipe(island.samples, { ...baseOpts, return_timestamps: true });
+    }
 
     const speechStart = island.speechStartSec ?? island.startSec;
     const speechEnd = island.speechEndSec ?? island.endSec;
-    const speechDur = Math.max(0.15, speechEnd - speechStart);
     const rawChunks = Array.isArray(sttOut?.chunks) ? sttOut.chunks : [];
-    const islandSegs = [];
+    const islandWords = [];
 
     if (rawChunks.length > 0) {
       for (const c of rawChunks) {
-        const txt = (c.text || '').trim();
-        if (!txt) continue;
-        const [localS, localE] = Array.isArray(c.timestamp) ? c.timestamp : [0, speechDur];
+        const cleanedWord = stripNonSpeechTags(c.text || '');
+        if (!cleanedWord) continue;
+        const [localS, localE] = Array.isArray(c.timestamp) ? c.timestamp : [0, speechEnd - speechStart];
         const s = Math.max(speechStart, island.startSec + (typeof localS === 'number' ? localS : 0));
         const e = Math.min(
           speechEnd,
           island.startSec +
             (typeof localE === 'number' && localE > (localS || 0)
               ? localE
-              : island.endSec - island.startSec),
+              : (typeof localS === 'number' ? localS + 0.2 : island.endSec - island.startSec)),
         );
-        islandSegs.push({ text: txt, startSec: s, endSec: Math.max(s + 0.15, e) });
+        islandWords.push({ text: cleanedWord, startSec: s, endSec: Math.max(s + 0.08, e), islandIdx: idx });
       }
     }
 
-    if (islandSegs.length === 0) {
-      const txt = (sttOut?.text || '').trim();
-      if (txt) {
-        islandSegs.push({ text: txt, startSec: speechStart, endSec: speechEnd });
+    if (islandWords.length === 0) {
+      const cleanedFull = stripNonSpeechTags(sttOut?.text || '');
+      if (cleanedFull) {
+        islandWords.push({ text: cleanedFull, startSec: speechStart, endSec: speechEnd, islandIdx: idx });
       }
     }
 
-    if (islandSegs.length > 0) {
-      // Anchor first and last chunk of this island to exact measured VAD speech boundaries
-      islandSegs[0].startSec = speechStart;
-      islandSegs[islandSegs.length - 1].endSec = speechEnd;
-      segments.push(...islandSegs);
+    if (islandWords.length > 0) {
+      islandWords[0].startSec = speechStart;
+      islandWords[islandWords.length - 1].endSec = speechEnd;
+      allWords.push(...islandWords);
     }
   }
+
+  // Group word-level timestamps into natural spoken clauses, splitting ONLY where a real pause occurred
+  let segments = [];
+  let curClause = null;
+
+  for (let i = 0; i < allWords.length; i++) {
+    const w = allWords[i];
+    if (!curClause) {
+      curClause = {
+        text: w.text,
+        startSec: w.startSec,
+        endSec: w.endSec,
+        wordCount: 1,
+        islandIdx: w.islandIdx,
+        pauseAfterSec: 0,
+      };
+      continue;
+    }
+
+    const crossIsland = w.islandIdx !== curClause.islandIdx;
+    const rawGapSec = Math.max(0, w.startSec - curClause.endSec);
+    // Verify against actual waveform energy so trailing vowels/reverb don't create false pauses
+    const realSilentSec = crossIsland
+      ? rawGapSec
+      : rawGapSec >= 0.2
+        ? measureRealSilenceSec(src16k, SR_16K, curClause.endSec - 0.06, w.startSec + 0.06, srcPeakRms)
+        : 0;
+
+    const endsSentence = /[.!?।،۔]$/.test(curClause.text);
+    const shouldSplit =
+      crossIsland ||
+      realSilentSec >= 0.36 ||
+      (endsSentence && realSilentSec >= 0.18) ||
+      curClause.wordCount >= 24;
+
+    if (shouldSplit) {
+      curClause.pauseAfterSec = crossIsland
+        ? Math.max(0.25, rawGapSec)
+        : Math.max(0.16, realSilentSec);
+      segments.push(curClause);
+      curClause = {
+        text: w.text,
+        startSec: w.startSec,
+        endSec: w.endSec,
+        wordCount: 1,
+        islandIdx: w.islandIdx,
+        pauseAfterSec: 0,
+      };
+    } else {
+      curClause.text = `${curClause.text} ${w.text}`.trim();
+      curClause.endSec = Math.max(curClause.endSec, w.endSec);
+      curClause.wordCount += 1;
+    }
+  }
+  if (curClause) segments.push(curClause);
 
   segments = cleanAndDedupeSegments(segments);
-
-  // Merge tiny back-to-back fragments (< 180ms gap and combined < 120 chars) for faster, smoother Kokoro synthesis
-  const mergedSegments = [];
-  for (const seg of segments) {
-    const prev = mergedSegments[mergedSegments.length - 1];
-    if (
-      prev &&
-      seg.startSec - prev.endSec < 0.18 &&
-      prev.text.length + seg.text.length < 120
-    ) {
-      prev.text = `${prev.text} ${seg.text}`.trim();
-      prev.endSec = Math.max(prev.endSec, seg.endSec);
-    } else {
-      mergedSegments.push({ ...seg });
-    }
-  }
-  segments = mergedSegments;
 
   const transcript = segments.map((s) => s.text).join(' ').trim();
   if (!transcript) {
@@ -315,9 +368,10 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
   const overallProsody = analyzeSpeechProsody(src16k, SR_16K, transcript);
 
   // Extract per-sentence prosody & context emotion
-  const sentenceProfiles = segments.map((seg) =>
-    analyzeSentenceDelivery(src16k, SR_16K, seg.text, seg.startSec, seg.endSec),
-  );
+  const sentenceProfiles = segments.map((seg) => ({
+    ...analyzeSentenceDelivery(src16k, SR_16K, seg.text, seg.startSec, seg.endSec),
+    pauseAfterSec: seg.pauseAfterSec || 0,
+  }));
 
   const renderedParts = [];
   let outSr = cfg.useKokoro ? 24000 : SR_16K;
@@ -327,7 +381,7 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
     const chosenVoice = voiceId || cfg.defaultVoice || 'af_heart';
 
     // Preserve exact leading pause before the speaker starts
-    if (matchProsody && sentenceProfiles.length > 0 && sentenceProfiles[0].startSec > 0.05) {
+    if (matchProsody && sentenceProfiles.length > 0 && sentenceProfiles[0].startSec > 0.08) {
       const leadSamples = Math.floor(sentenceProfiles[0].startSec * outSr);
       renderedParts.push(new Float32Array(leadSamples));
       totalLen += leadSamples;
@@ -359,10 +413,8 @@ async function runSttTtsPipeline(src16k, langCode, voiceId, matchProsody, extraP
       totalLen += seg.length;
 
       if (i < sentenceProfiles.length - 1) {
-        const nextStart = sentenceProfiles[i + 1].startSec;
-        // Calculate exact pause from original audio (no artificial upper cap)
-        const exactPauseSec = Math.max(0.12, nextStart - sp.endSec);
-        const pauseSec = matchProsody ? exactPauseSec : 0.2;
+        // Use the exact waveform-verified pause measured between this clause and the next
+        const pauseSec = matchProsody ? Math.max(0.14, sp.pauseAfterSec || 0.2) : 0.2;
         const silSamples = Math.floor(pauseSec * outSr);
         renderedParts.push(new Float32Array(silSamples));
         totalLen += silSamples;
