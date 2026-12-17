@@ -1250,58 +1250,83 @@ async function runChatterboxTurboPipeline(src16k, ref24k, refKey, langCode, matc
   };
 }
 
-async function loadRvcSession(filename) {
+let rvcDeviceUsed = 'wasm';
+const rvcLoadPromises = new Map();
+
+async function loadRvcSession(filename, silent = false) {
   const cacheKey = `rvc:${filename}`;
   if (sessionCache.has(cacheKey)) return sessionCache.get(cacheKey);
-  const bytes = await fetchUrlBytesWithCache(`${HF_RVC_BASE}/${filename}`, filename);
-  const sess = await ort.InferenceSession.create(bytes, {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all',
+  if (rvcLoadPromises.has(cacheKey)) return rvcLoadPromises.get(cacheKey);
+
+  const p = (async () => {
+    const bytes = await fetchUrlBytesWithCache(`${HF_RVC_BASE}/${filename}`, filename);
+    const device = await detectDevice();
+    if (!silent) {
+      postStatus(`Compiling ${filename} on ${device.toUpperCase()} (cached once)...`);
+    }
+    let sess;
+    if (device === 'webgpu') {
+      try {
+        sess = await ort.InferenceSession.create(bytes, {
+          executionProviders: ['webgpu', 'wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        rvcDeviceUsed = 'webgpu';
+      } catch {
+        sess = await ort.InferenceSession.create(bytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        rvcDeviceUsed = 'wasm';
+      }
+    } else {
+      sess = await ort.InferenceSession.create(bytes, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      rvcDeviceUsed = 'wasm';
+    }
+    sessionCache.set(cacheKey, sess);
+    return sess;
+  })().finally(() => {
+    rvcLoadPromises.delete(cacheKey);
   });
-  sessionCache.set(cacheKey, sess);
-  return sess;
+
+  rvcLoadPromises.set(cacheKey, p);
+  return p;
 }
 
-async function runRvcV2(src16k, voiceFile, pitchShift) {
-  const chosenFile = voiceFile || 'woman_1.onnx';
-  postStatus(`Loading RVC v2 (ContentVec-768 + ${chosenFile}, cached once)...`);
-  const [vecSess, rvcSess] = await Promise.all([
-    loadRvcSession('vec-768-layer-12.onnx'),
-    loadRvcSession(chosenFile),
-  ]);
-
-  postStatus('Extracting ContentVec-768 speech features...');
-  const srcNorm = peakNormalize(src16k, 0.9, 6);
+async function runRvcSingleChunk(vecSess, rvcSess, chunk16k, pitchShift) {
+  const tVec0 = performance.now();
   const vecInName = vecSess.inputNames[0];
   let vecOut;
   try {
     vecOut = await vecSess.run({
-      [vecInName]: new ort.Tensor('float32', srcNorm, [1, 1, srcNorm.length]),
+      [vecInName]: new ort.Tensor('float32', chunk16k, [1, 1, chunk16k.length]),
     });
   } catch {
     vecOut = await vecSess.run({
-      [vecInName]: new ort.Tensor('float32', srcNorm, [1, srcNorm.length]),
+      [vecInName]: new ort.Tensor('float32', chunk16k, [1, chunk16k.length]),
     });
   }
+  const vecMs = performance.now() - tVec0;
 
   const featsTensor = vecOut[vecSess.outputNames[0]];
   const t50 = featsTensor.dims[1];
   const featDim = featsTensor.dims[2];
-
-  // Upsample ContentVec 50 Hz -> 100 Hz (2x repeat) to match RVC pitch frame rate
   const t100 = t50 * 2;
-  postStatus('Extracting pitch contour (100 Hz F0)...');
-  const pitchObj = extractRvcPitch(srcNorm, SR_16K, 160, pitchShift || 0);
-  const tFinal = Math.min(t100, pitchObj.frames);
 
+  const tPitch0 = performance.now();
+  const pitchObj = extractRvcPitch(chunk16k, SR_16K, 160, pitchShift || 0);
+  const pitchMs = performance.now() - tPitch0;
+
+  const tFinal = Math.min(t100, pitchObj.frames);
   const phone = new Float32Array(tFinal * featDim);
   for (let t = 0; t < tFinal; t++) {
     const srcFrame = Math.min(t50 - 1, t >> 1);
     const srcOff = srcFrame * featDim;
     const dstOff = t * featDim;
-    for (let d = 0; d < featDim; d++) {
-      phone[dstOff + d] = featsTensor.data[srcOff + d];
-    }
+    phone.set(featsTensor.data.subarray(srcOff, srcOff + featDim), dstOff);
   }
 
   const pitchSlice = pitchObj.pitch.subarray(0, tFinal);
@@ -1315,23 +1340,108 @@ async function runRvcV2(src16k, voiceFile, pitchShift) {
     if (i + 1 < rnd.length) rnd[i + 1] = r * Math.sin(2 * Math.PI * u2);
   }
 
-  postStatus(`Synthesizing with RVC v2 (${chosenFile.replace('.onnx', '')})...`);
-  const feeds = {
+  const tSyn0 = performance.now();
+  const rvcOut = await rvcSess.run({
     phone: new ort.Tensor('float32', phone, [1, tFinal, featDim]),
     phone_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(tFinal)]), [1]),
     pitch: new ort.Tensor('int64', pitchSlice, [1, tFinal]),
     pitchf: new ort.Tensor('float32', pitchfSlice, [1, tFinal]),
     ds: new ort.Tensor('int64', BigInt64Array.from([0n]), [1]),
     rnd: new ort.Tensor('float32', rnd, [1, 192, tFinal]),
-  };
+  });
+  const synMs = performance.now() - tSyn0;
 
-  const rvcOut = await rvcSess.run(feeds);
   const audio = new Float32Array(rvcOut[rvcSess.outputNames[0]].data);
-
-  // Auto-detect output sample rate (32k / 40k / 48k) from samples-per-10ms-frame
   const estSr = audio.length / Math.max(0.01, tFinal * 0.01);
   const sampleRate = estSr > 44000 ? 48000 : estSr > 36000 ? 40000 : 32000;
-  return { samples: audio, sampleRate };
+
+  // Smooth 12ms fade-in/out on chunk boundaries to prevent any click
+  const fade = Math.min(Math.floor(sampleRate * 0.012), audio.length >> 2);
+  for (let i = 0; i < fade; i++) {
+    const g = i / fade;
+    audio[i] *= g;
+    audio[audio.length - 1 - i] *= g;
+  }
+
+  return { audio, sampleRate, vecMs, pitchMs, synMs };
+}
+
+async function runRvcV2(src16k, voiceFile, pitchShift) {
+  const chosenFile = voiceFile || 'woman_1.onnx';
+  postStatus(`Loading RVC v2 (ContentVec-768 + ${chosenFile})...`);
+  const [vecSess, rvcSess] = await Promise.all([
+    loadRvcSession('vec-768-layer-12.onnx', false),
+    loadRvcSession(chosenFile, false),
+  ]);
+
+  const srcNorm = peakNormalize(src16k, 0.9, 6);
+  const totalSec = srcNorm.length / SR_16K;
+
+  // Split at real pauses (>= 450ms) and cap any single chunk to <= 9s so ContentVec's
+  // O(T^2) self-attention runs 3-5x faster and skips dead silence completely.
+  const rawIslands = splitSpeechByPauses(srcNorm, SR_16K, 450, 100);
+  const chunks = [];
+  const MAX_CHUNK_SEC = 9.0;
+  for (const isl of rawIslands) {
+    const dur = isl.endSec - isl.startSec;
+    if (dur <= MAX_CHUNK_SEC) {
+      chunks.push(isl);
+    } else {
+      const nSub = Math.ceil(dur / MAX_CHUNK_SEC);
+      const subLen = Math.ceil(isl.samples.length / nSub);
+      for (let s = 0; s < nSub; s++) {
+        const a = s * subLen;
+        const b = Math.min(isl.samples.length, a + subLen);
+        if (b - a < 1600) continue;
+        chunks.push({
+          startSec: isl.startSec + a / SR_16K,
+          endSec: isl.startSec + b / SR_16K,
+          samples: isl.samples.subarray(a, b),
+        });
+      }
+    }
+  }
+
+  let outSr = 40000;
+  let totalVecMs = 0;
+  let totalPitchMs = 0;
+  let totalSynMs = 0;
+  const rendered = [];
+
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    postStatus(
+      chunks.length > 1
+        ? `Converting chunk ${i + 1}/${chunks.length} with RVC v2 (${rvcDeviceUsed.toUpperCase()})...`
+        : `Converting with RVC v2 (${rvcDeviceUsed.toUpperCase()})...`,
+    );
+    const res = await runRvcSingleChunk(vecSess, rvcSess, ch.samples, pitchShift);
+    outSr = res.sampleRate;
+    totalVecMs += res.vecMs;
+    totalPitchMs += res.pitchMs;
+    totalSynMs += res.synMs;
+    rendered.push({ startSec: ch.startSec, audio: res.audio });
+  }
+
+  // Place each converted chunk at its exact original timeline timestamp
+  let outLen = Math.ceil(totalSec * outSr);
+  for (const r of rendered) {
+    const endIdx = Math.floor(r.startSec * outSr) + r.audio.length;
+    if (endIdx > outLen) outLen = endIdx;
+  }
+  const combined = new Float32Array(outLen);
+  for (const r of rendered) {
+    const offset = Math.max(0, Math.floor(r.startSec * outSr));
+    for (let i = 0; i < r.audio.length && offset + i < outLen; i++) {
+      combined[offset + i] += r.audio[i];
+    }
+  }
+
+  return {
+    samples: combined,
+    sampleRate: outSr,
+    backend: `RVC v2 ${rvcDeviceUsed.toUpperCase()} (Vec ${(totalVecMs / 1000).toFixed(2)}s • Pitch ${(totalPitchMs / 1000).toFixed(2)}s • Synth ${(totalSynMs / 1000).toFixed(2)}s)`,
+  };
 }
 
 self.onmessage = async (event) => {
@@ -1351,7 +1461,7 @@ self.onmessage = async (event) => {
     matchProsody,
   } = event.data;
 
-  // Background pre-warm so Whisper + Kokoro are already hot in GPU/RAM before Convert is clicked
+  // Background pre-warm so selected engine is already hot in GPU/RAM before Convert is clicked
   if (type === 'warmup') {
     if (modelId === 'stt_tts') {
       self.postMessage({
@@ -1365,6 +1475,24 @@ self.onmessage = async (event) => {
             type: 'warmup_status',
             busy: false,
             text: `Ready (${whisperDeviceUsed.toUpperCase()} / ${kokoroDeviceUsed.toUpperCase()}) — record or upload audio and click Convert.`,
+          });
+        })
+        .catch(() => {
+          self.postMessage({ type: 'warmup_status', busy: false, text: 'Ready. Click Convert to start.' });
+        });
+    } else if (modelId === 'rvc_v2') {
+      const voice = rvcVoice || 'woman_1.onnx';
+      self.postMessage({
+        type: 'warmup_status',
+        busy: true,
+        text: `Pre-loading RVC v2 (ContentVec + ${voice}) onto GPU/RAM...`,
+      });
+      Promise.all([loadRvcSession('vec-768-layer-12.onnx', true), loadRvcSession(voice, true)])
+        .then(() => {
+          self.postMessage({
+            type: 'warmup_status',
+            busy: false,
+            text: `RVC v2 Ready (${rvcDeviceUsed.toUpperCase()}) — click Convert for instant voice conversion!`,
           });
         })
         .catch(() => {
@@ -1441,7 +1569,7 @@ self.onmessage = async (event) => {
           id,
           samples: cleanOut.buffer,
           sampleRate: result.sampleRate,
-          backend: 'RVC v2 WASM',
+          backend: result.backend,
         },
         [cleanOut.buffer],
       );

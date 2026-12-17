@@ -6,7 +6,7 @@ import {
 } from './audio-dsp.js';
 import { MODEL_CATALOG } from './engines.js';
 
-let selectedModelId = 'stt_tts';
+let selectedModelId = 'rvc_v2';
 let sourceRawBuffer = null;
 let customRefRawBuffer = null;
 const presetRefBufferCache = new Map();
@@ -118,6 +118,11 @@ function renderModelSelector() {
       renderModelSelector();
       renderSelectedModelDetail();
       syncModePanels();
+      if (m.id === 'rvc_v2') {
+        getWorker().postMessage({ type: 'warmup', modelId: 'rvc_v2', rvcVoice: $('rvcVoiceSelect').value });
+      } else if (m.id === 'stt_tts') {
+        getWorker().postMessage({ type: 'warmup', modelId: 'stt_tts' });
+      }
     });
     grid.appendChild(btn);
   }
@@ -373,6 +378,11 @@ $('rvcPitchRange').addEventListener('input', () => {
   const v = Number($('rvcPitchRange').value);
   $('rvcPitchVal').textContent = v > 0 ? `+${v} st` : `${v} st`;
 });
+$('rvcVoiceSelect').addEventListener('change', () => {
+  if (selectedModelId === 'rvc_v2') {
+    getWorker().postMessage({ type: 'warmup', modelId: 'rvc_v2', rvcVoice: $('rvcVoiceSelect').value });
+  }
+});
 $('chatterboxTargetVoice').addEventListener('change', () => {
   if ($('chatterboxTargetVoice').value === 'custom') {
     $('customRefFile').click();
@@ -482,10 +492,14 @@ $('convertBtn').addEventListener('click', async () => {
   }
 });
 
-// Initialize UI & pre-warm STT/TTS models quietly in the background
+// Initialize UI & pre-warm active model quietly in the background
 populateKokoroVoices();
 renderModelSelector();
 renderSelectedModelDetail();
 renderComparisonTable();
 syncModePanels();
-getWorker().postMessage({ type: 'warmup', modelId: 'stt_tts' });
+getWorker().postMessage({
+  type: 'warmup',
+  modelId: selectedModelId,
+  rvcVoice: $('rvcVoiceSelect').value,
+});
