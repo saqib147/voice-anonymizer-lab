@@ -444,7 +444,7 @@ $('convertBtn').addEventListener('click', async () => {
           srcSamples: src16k.buffer,
           rvcVoice: $('rvcVoiceSelect').value,
           pitchShift: Number($('rvcPitchRange').value),
-          noiseGate: $('noiseGateToggle').checked,
+          noiseGate: $('rvcNoiseGateToggle').checked,
         },
         [src16k.buffer],
       );

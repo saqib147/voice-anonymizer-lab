@@ -1252,6 +1252,30 @@ async function runChatterboxTurboPipeline(src16k, ref24k, refKey, langCode, matc
 
 let rvcDeviceUsed = 'wasm';
 const rvcLoadPromises = new Map();
+const rvcVoiceDimCache = new Map(); // remembers 256 vs 768 per voice file
+
+function detectRvcPhoneDim(rvcSess, voiceFile) {
+  if (rvcVoiceDimCache.has(voiceFile)) return rvcVoiceDimCache.get(voiceFile);
+  try {
+    // onnxruntime-web >= 1.20 exposes inputMetadata array or map
+    const meta = rvcSess.inputMetadata;
+    if (Array.isArray(meta)) {
+      const phoneMeta = meta.find((m) => m?.name === 'phone');
+      const dim = phoneMeta?.shape?.[2];
+      if (dim === 256 || dim === 768) {
+        rvcVoiceDimCache.set(voiceFile, dim);
+        return dim;
+      }
+    } else if (meta && meta.phone?.shape?.[2]) {
+      const dim = meta.phone.shape[2];
+      if (dim === 256 || dim === 768) {
+        rvcVoiceDimCache.set(voiceFile, dim);
+        return dim;
+      }
+    }
+  } catch {}
+  return 768;
+}
 
 async function loadRvcSession(filename, silent = false) {
   const cacheKey = `rvc:${filename}`;
@@ -1368,11 +1392,11 @@ async function runRvcSingleChunk(vecSess, rvcSess, chunk16k, pitchShift) {
 
 async function runRvcV2(src16k, voiceFile, pitchShift) {
   const chosenFile = voiceFile || 'woman_1.onnx';
-  postStatus(`Loading RVC v2 (ContentVec-768 + ${chosenFile})...`);
-  const [vecSess, rvcSess] = await Promise.all([
-    loadRvcSession('vec-768-layer-12.onnx', false),
-    loadRvcSession(chosenFile, false),
-  ]);
+  postStatus(`Loading RVC voice (${chosenFile})...`);
+  const rvcSess = await loadRvcSession(chosenFile, false);
+  let phoneDim = detectRvcPhoneDim(rvcSess, chosenFile);
+  let vecFile = phoneDim === 256 ? 'vec-256-layer-9.onnx' : 'vec-768-layer-12.onnx';
+  let vecSess = await loadRvcSession(vecFile, false);
 
   const srcNorm = peakNormalize(src16k, 0.9, 6);
   const totalSec = srcNorm.length / SR_16K;
@@ -1412,10 +1436,31 @@ async function runRvcV2(src16k, voiceFile, pitchShift) {
     const ch = chunks[i];
     postStatus(
       chunks.length > 1
-        ? `Converting chunk ${i + 1}/${chunks.length} with RVC v2 (${rvcDeviceUsed.toUpperCase()})...`
-        : `Converting with RVC v2 (${rvcDeviceUsed.toUpperCase()})...`,
+        ? `Converting chunk ${i + 1}/${chunks.length} with RVC (${rvcDeviceUsed.toUpperCase()})...`
+        : `Converting with RVC (${rvcDeviceUsed.toUpperCase()})...`,
     );
-    const res = await runRvcSingleChunk(vecSess, rvcSess, ch.samples, pitchShift);
+    let res;
+    try {
+      res = await runRvcSingleChunk(vecSess, rvcSess, ch.samples, pitchShift);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      // Auto-switch between 256-dim (v1) and 768-dim (v2) ContentVec if voice model expects the other
+      if (msg.includes('Expected: 256') && phoneDim !== 256) {
+        phoneDim = 256;
+        rvcVoiceDimCache.set(chosenFile, 256);
+        postStatus('Voice uses 256-dim ContentVec — loading vec-256-layer-9.onnx (cached once)...');
+        vecSess = await loadRvcSession('vec-256-layer-9.onnx', false);
+        res = await runRvcSingleChunk(vecSess, rvcSess, ch.samples, pitchShift);
+      } else if (msg.includes('Expected: 768') && phoneDim !== 768) {
+        phoneDim = 768;
+        rvcVoiceDimCache.set(chosenFile, 768);
+        postStatus('Voice uses 768-dim ContentVec — loading vec-768-layer-12.onnx (cached once)...');
+        vecSess = await loadRvcSession('vec-768-layer-12.onnx', false);
+        res = await runRvcSingleChunk(vecSess, rvcSess, ch.samples, pitchShift);
+      } else {
+        throw err;
+      }
+    }
     outSr = res.sampleRate;
     totalVecMs += res.vecMs;
     totalPitchMs += res.pitchMs;
